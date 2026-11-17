@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PORT="${PORT:-8000}"
+PORT="${PORT:-8080}"
 APP="${APP:-server.app:app}"
 
 # Allow explicit override if needed

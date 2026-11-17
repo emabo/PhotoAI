@@ -25,3 +25,7 @@ data/geonames/
 
 # Local personal notes
 MYTODO
+
+# Claude Code local notes and TODO
+CLAUDE.md
+TODO.md
