@@ -135,6 +135,9 @@ PHOTOAI_DEFAULT_K=60
 PHOTOAI_MAX_K=200
 PHOTOAI_MAX_CANDIDATES=1000
 PHOTOAI_RESTRICT_TO_PHOTOS_DIR=1
+PHOTOAI_SELECTED_DIR=~/Pictures/PhotoAISelectedImages
+PHOTOAI_DISPLAY_MAX=3840
+PHOTOAI_DISPLAY_CACHE_DIR=/path/to/cache/display
 ```
 
 ### Verification helper variables
@@ -289,10 +292,13 @@ uvicorn server.app:app --host 127.0.0.1 --port 8000
 - `GET /api/search_html` — HTML search results
 - `POST /api/search_by_image_html` — search by uploaded image
 - `POST /api/delete_images` — delete images
+- `POST /api/copy_selected` — copy the selected originals to `PHOTOAI_SELECTED_DIR` (read-only: archive, files and DB are never modified; existing files in the destination are never overwritten)
 - `GET /photo/{sha1}` — media detail page
 - `GET /viewer/{sha1}` — viewer page
+- `GET /slideshow` — fullscreen slideshow (`ctx`, `start`, `interval`, `order=original|shuffle`, `videos=skip|play`, `info=0|1`, `back`, `max`)
+- `POST /api/slideshow_context` — store a list of ids (e.g. the selected photos) for a slideshow
 - `GET /thumb/{sha1}.jpg` — thumbnail
-- `GET /img/{sha1}` — original file
+- `GET /img/{sha1}` — original file; `?max=N` serves a cached JPEG resized to at most N px (photos only)
 
 ### Important variables
 
@@ -307,6 +313,16 @@ uvicorn server.app:app --host 127.0.0.1 --port 8000
 - `PHOTOAI_MAX_K`
 - `PHOTOAI_MAX_CANDIDATES`
 - `PHOTOAI_RESTRICT_TO_PHOTOS_DIR`
+- `PHOTOAI_SELECTED_DIR` (default `~/Pictures/PhotoAISelectedImages`)
+- `PHOTOAI_DISPLAY_MAX` (default `3840`): longest side of the resized photos used by the viewer and the slideshow
+- `PHOTOAI_DISPLAY_CACHE_DIR` (default `cache/display`): cache of those resized photos (safe to delete)
+
+### Slideshow and TV
+
+- **▶ Slideshow** above the results plays the whole search (all pages); in the selection bar it plays only the selected photos; in the viewer (button or Enter/OK) it starts from the current photo. Options (interval, order, videos) are remembered in the browser.
+- Keys: OK/Enter = fullscreen the first time, then play/pause · ←/→ previous/next · ↑/↓ longer/shorter interval · I (yellow key) = date and place · F = fullscreen · Esc/Back = exit.
+- TV layout (bigger controls, auto-hidden cursor) is detected from the browser User-Agent (LG webOS, Tizen, Android TV, ...). Force it with `?tv=1` or disable it with `?tv=0` (remembered in a cookie; `?tv=auto` goes back to detection).
+- Browsers only allow fullscreen after a key press, and the Wake Lock API needs HTTPS: on a TV over plain HTTP the TV's own screen saver/power settings may need adjusting for long slideshows.
 
 ---
 

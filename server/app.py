@@ -1,8 +1,11 @@
 # server/app.py
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
+import shutil
 import time
 import sqlite3
 import uuid
@@ -18,7 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from fastapi import FastAPI, Query, UploadFile, File, HTTPException, Body
+from fastapi import FastAPI, Query, UploadFile, File, HTTPException, Body, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
 
 import chromadb
@@ -71,19 +74,34 @@ MAX_CANDIDATES = int(os.environ.get("PHOTOAI_MAX_CANDIDATES", "1000"))
 SQLITE_DIR = Path(os.environ.get("PHOTOAI_SQLITE_DIR", str(BASE / "db" / "sqlite"))).expanduser().resolve()
 SQLITE_DB_PATH = SQLITE_DIR / "photo_ai.sqlite"
 
+# Resized copies of photos for the viewer/slideshow (TVs and monitors don't need
+# 24+ MP originals). Cached as <DISPLAY_CACHE_DIR>/<max>/<sha1>.jpg.
+DISPLAY_CACHE_DIR = Path(
+    os.environ.get("PHOTOAI_DISPLAY_CACHE_DIR", str(BASE / "cache" / "display"))
+).expanduser().resolve()
+DISPLAY_MAX = max(640, min(int(os.environ.get("PHOTOAI_DISPLAY_MAX", "3840")), 8192))
+
 # Safety: if true, only serve images whose resolved path is under PHOTOS_DIR
 RESTRICT_TO_PHOTOS_DIR = os.environ.get("PHOTOAI_RESTRICT_TO_PHOTOS_DIR", "1").strip() not in ("0", "false", "False")
 
+# Destination folder for "Copy selected" (read-only export of original files)
+SELECTED_DIR = Path(
+    os.environ.get("PHOTOAI_SELECTED_DIR", str(Path.home() / "Pictures" / "PhotoAISelectedImages"))
+).expanduser().resolve()
+
 CHROMA_DIR.mkdir(parents=True, exist_ok=True)
 THUMB_DIR.mkdir(parents=True, exist_ok=True)
+DISPLAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 logger = logging.getLogger("photoai")
 logger.info(
-    "PHOTOAI config | CHROMA_DIR=%s THUMB_DIR=%s PHOTOS_DIR=%s SQLITE_DB=%s COLLECTION=%s DEVICE=%s THUMB_SIZE=%s DEFAULT_K=%s MAX_K=%s MAX_CANDIDATES=%s RESTRICT_TO_PHOTOS_DIR=%s",
+    "PHOTOAI config | CHROMA_DIR=%s THUMB_DIR=%s DISPLAY_CACHE_DIR=%s DISPLAY_MAX=%s PHOTOS_DIR=%s SQLITE_DB=%s COLLECTION=%s DEVICE=%s THUMB_SIZE=%s DEFAULT_K=%s MAX_K=%s MAX_CANDIDATES=%s RESTRICT_TO_PHOTOS_DIR=%s",
     CHROMA_DIR,
     THUMB_DIR,
+    DISPLAY_CACHE_DIR,
+    DISPLAY_MAX,
     PHOTOS_DIR,
     SQLITE_DB_PATH,
     COLLECTION,
@@ -96,6 +114,8 @@ logger.info(
 )
 
 SEARCH_CONTEXT_TTL_SEC = 30 * 60
+# Each search stores its whole result list too (for slideshows): cap memory use.
+SEARCH_CONTEXT_MAX = 300
 SEARCH_CONTEXTS: Dict[str, Dict[str, Any]] = {}
 
 # ---------------------------
@@ -231,6 +251,83 @@ def ensure_thumb(sha1: str, img_path: Path, size: int = THUMB_SIZE, mime: Option
         return out
     except Exception:
         return None
+
+
+def display_cache_paths(sha1: str) -> List[Path]:
+    """All cached resized copies of a photo (one per requested max size)."""
+    if not DISPLAY_CACHE_DIR.exists():
+        return []
+    return [d / f"{sha1}.jpg" for d in DISPLAY_CACHE_DIR.iterdir() if d.is_dir()]
+
+
+def ensure_display_image(sha1: str, img_path: Path, max_side: int) -> Optional[Path]:
+    """
+    Return a JPEG copy of the photo whose longest side is at most max_side,
+    EXIF-oriented, cached on disk. Returns None if the original is already small
+    enough to be served as is (or cannot be decoded).
+    """
+    out = DISPLAY_CACHE_DIR / str(max_side) / f"{sha1}.jpg"
+    if out.exists():
+        return out
+    try:
+        with Image.open(img_path) as im:
+            w, h = im.size
+            is_heif = (im.format or "").upper() in {"HEIF", "HEIC", "AVIF"}
+            if max(w, h) <= max_side and not is_heif:
+                return None
+            # JPEG: decode directly at a reduced scale (much faster on big files).
+            if (im.format or "").upper() == "JPEG":
+                im.draft("RGB", (max_side, max_side))
+            oriented = _apply_exif_orientation(im).convert("RGB")
+            oriented.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
+            oriented.save(tmp, "JPEG", quality=88, optimize=True, progressive=True)
+            os.replace(tmp, out)
+            return out
+    except Exception as e:
+        logger.warning("display image failed for %s: %s", sha1, e)
+        return None
+
+
+def display_src(sha1: str, is_video: bool = False) -> str:
+    """URL used by viewer/slideshow pages: resized for photos, original for videos."""
+    if is_video:
+        return f"/img/{sha1}"
+    return f"/img/{sha1}?max={DISPLAY_MAX}"
+
+
+TV_COOKIE = "photoai_tv"
+TV_UA_RE = re.compile(r"web0s|webos|smart-?tv|tizen|bravia|hbbtv|googletv|android tv|aftm|aftb|aftt|crkey|netcast", re.I)
+
+
+def tv_mode_for(request: Request, tv: str = "") -> tuple[bool, Optional[str]]:
+    """
+    Decide whether to render the TV-friendly layout.
+    Order: explicit ?tv=1/0 (also remembered in a cookie), then the cookie, then
+    the browser User-Agent (LG webOS, Samsung Tizen, Android TV, ...).
+    Returns (is_tv, cookie_value_to_set_or_None).
+    """
+    v = (tv or "").strip().lower()
+    if v in ("1", "true", "on", "yes"):
+        return True, "1"
+    if v in ("0", "false", "off", "no"):
+        return False, "0"
+    if v == "auto":
+        return bool(TV_UA_RE.search(request.headers.get("user-agent", ""))), ""
+    c = request.cookies.get(TV_COOKIE, "")
+    if c in ("1", "0"):
+        return c == "1", None
+    return bool(TV_UA_RE.search(request.headers.get("user-agent", ""))), None
+
+
+def html_page(content: str, cookie_value: Optional[str]) -> HTMLResponse:
+    resp = HTMLResponse(content)
+    if cookie_value == "":
+        resp.delete_cookie(TV_COOKIE)
+    elif cookie_value is not None:
+        resp.set_cookie(TV_COOKIE, cookie_value, max_age=5 * 365 * 24 * 3600, samesite="lax")
+    return resp
 
 
 def html_escape(s: str) -> str:
@@ -542,18 +639,36 @@ def _fmt_duration(seconds: Any) -> str:
         return "-"
 
 
-def store_search_context(ids: List[str]) -> str:
+def store_search_context(ids: List[str], full: Optional[str] = None) -> str:
+    """
+    Store an ordered list of ids and return its token. `full` optionally links a
+    page-sized context to the context holding the whole (unpaginated) result,
+    used to start a slideshow from the viewer over the entire search.
+    """
     now = time.time()
     expired = [k for k, v in SEARCH_CONTEXTS.items() if now - float(v.get("created_at", 0)) > SEARCH_CONTEXT_TTL_SEC]
     for k in expired:
         SEARCH_CONTEXTS.pop(k, None)
+    while len(SEARCH_CONTEXTS) >= SEARCH_CONTEXT_MAX:
+        SEARCH_CONTEXTS.pop(next(iter(SEARCH_CONTEXTS)), None)  # oldest first
 
     token = uuid.uuid4().hex
     SEARCH_CONTEXTS[token] = {
         "ids": list(ids),
         "created_at": now,
     }
+    if full:
+        SEARCH_CONTEXTS[token]["full"] = full
     return token
+
+
+def full_context_token(token: str) -> str:
+    """Token of the whole-result context linked to a page context (or the token itself)."""
+    item = SEARCH_CONTEXTS.get((token or "").strip()) or {}
+    full = str(item.get("full") or "")
+    if full and load_search_context(full) is not None:
+        return full
+    return token if load_search_context(token) is not None else ""
 
 
 def load_search_context(token: str) -> Optional[List[str]]:
@@ -574,6 +689,80 @@ def load_search_context(token: str) -> Optional[List[str]]:
     if not isinstance(ids, list):
         return None
     return [str(x) for x in ids]
+
+
+def all_ids_in_date_order() -> List[str]:
+    """Whole archive in the same order used by the detail/viewer fallback navigation."""
+    if not SQLITE_DB_PATH.exists():
+        return []
+    con = sqlite_connect()
+    try:
+        rows = con.execute(
+            "SELECT sha1 FROM images ORDER BY (taken_at IS NULL) ASC, taken_at ASC, path ASC"
+        ).fetchall()
+        return [r["sha1"] for r in rows]
+    finally:
+        con.close()
+
+
+def fetch_slideshow_items(ids: List[str]) -> List[List[Any]]:
+    """
+    Compact per-item data for the slideshow page, preserving the order of `ids`:
+    [sha1, is_video (0/1), date label, place label]. Unknown ids are dropped.
+    """
+    if not ids or not SQLITE_DB_PATH.exists():
+        return []
+    info: Dict[str, List[Any]] = {}
+    con = sqlite_connect()
+    try:
+        chunk = 900  # stay below SQLite's bound-parameter limit
+        for i in range(0, len(ids), chunk):
+            part = ids[i:i + chunk]
+            placeholders = ",".join(["?"] * len(part))
+            rows = con.execute(
+                f"SELECT sha1, path, mime, taken_at, place_name, city, country "
+                f"FROM images WHERE sha1 IN ({placeholders})",
+                tuple(part),
+            ).fetchall()
+            for r in rows:
+                is_vid = is_video_media(Path(str(r["path"] or "")), str(r["mime"] or "").lower())
+                ts = r["taken_at"]
+                # Same date formatting as the grid cards.
+                date_label = time.strftime("%d/%m/%Y", time.gmtime(ts)) if isinstance(ts, (int, float)) else ""
+                place = str(r["place_name"] or "").strip()
+                if not place:
+                    place = ", ".join(x for x in (str(r["city"] or "").strip(), str(r["country"] or "").strip()) if x)
+                info[r["sha1"]] = [r["sha1"], 1 if is_vid else 0, date_label, place]
+    finally:
+        con.close()
+    return [info[sid] for sid in ids if sid in info]
+
+
+def fetch_mimes(ids: List[str]) -> Dict[str, bool]:
+    """sha1 -> is_video for a handful of ids (viewer preloading)."""
+    ids = [i for i in ids if i]
+    if not ids or not SQLITE_DB_PATH.exists():
+        return {}
+    con = sqlite_connect()
+    try:
+        placeholders = ",".join(["?"] * len(ids))
+        rows = con.execute(
+            f"SELECT sha1, path, mime FROM images WHERE sha1 IN ({placeholders})", tuple(ids)
+        ).fetchall()
+        return {
+            r["sha1"]: is_video_media(Path(str(r["path"] or "")), str(r["mime"] or "").lower())
+            for r in rows
+        }
+    finally:
+        con.close()
+
+
+def safe_local_href(href: str, default: str = "/") -> str:
+    """Only allow same-site relative URLs (avoid open redirects via ?back=)."""
+    h = (href or "").strip()
+    if h.startswith("/") and not h.startswith("//") and "\\" not in h:
+        return h
+    return default
 
 
 def sqlite_table_exists(con: sqlite3.Connection, name: str) -> bool:
@@ -671,6 +860,12 @@ def delete_images_everywhere(ids: List[str]) -> Dict[str, Any]:
             except Exception:
                 thumb_delete_errors += 1
 
+            for display_copy in display_cache_paths(sid):
+                try:
+                    display_copy.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         if sqlite_table_exists(con, "captions_fts"):
             con.execute(
                 f"DELETE FROM captions_fts WHERE sha1 IN ({placeholders})",
@@ -726,6 +921,110 @@ def delete_images_everywhere(ids: List[str]) -> Dict[str, Any]:
     return out
 
 
+def _is_within(p: Path, root: Path) -> bool:
+    return p == root or root in p.parents
+
+
+def _file_sha1(p: Path) -> str:
+    h = hashlib.sha1()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_images_to_selected_dir(ids: List[str]) -> Dict[str, Any]:
+    """
+    Copy the original files of the given sha1s into SELECTED_DIR.
+
+    Strictly read-only towards the archive: SQLite is opened with mode=ro,
+    sources are only read, and nothing is written to PHOTOS_DIR, the DB,
+    Chroma or the thumbnail cache.
+    """
+    ordered_ids: List[str] = []
+    seen = set()
+    for raw in ids:
+        sid = str(raw or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", sid) and sid not in seen:
+            seen.add(sid)
+            ordered_ids.append(sid)
+
+    dest_dir = SELECTED_DIR
+    for protected in (PHOTOS_DIR, SQLITE_DIR, CHROMA_DIR, THUMB_DIR):
+        if _is_within(dest_dir, protected) or _is_within(protected, dest_dir):
+            raise HTTPException(400, f"PHOTOAI_SELECTED_DIR must be outside the archive ({protected})")
+
+    out: Dict[str, Any] = {
+        "dest_dir": str(dest_dir),
+        "requested": len(ordered_ids),
+        "copied": 0,
+        "already_present": 0,
+        "missing": 0,
+        "errors": 0,
+        "files": [],
+    }
+    if not ordered_ids:
+        return out
+
+    con = sqlite3.connect(f"{SQLITE_DB_PATH.as_uri()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        placeholders = ",".join(["?"] * len(ordered_ids))
+        rows = con.execute(
+            f"SELECT sha1, path FROM images WHERE sha1 IN ({placeholders})",
+            tuple(ordered_ids),
+        ).fetchall()
+    finally:
+        con.close()
+    path_by_id = {r["sha1"]: r["path"] for r in rows}
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    for sid in ordered_ids:
+        src = resolve_image_path_from_rel(path_by_id.get(sid))
+        if src is None or not src.is_file() or not within_photos_dir(src):
+            out["missing"] += 1
+            continue
+        src = src.resolve()
+
+        # Keep the original filename; on a name clash with a different file,
+        # append the short sha1 so nothing in the destination is overwritten.
+        candidates = [
+            dest_dir / src.name,
+            dest_dir / f"{src.stem}_{sid[:8]}{src.suffix}",
+        ]
+        target: Optional[Path] = None
+        already = False
+        try:
+            for cand in candidates:
+                if not cand.exists():
+                    target = cand
+                    break
+                if cand.is_file() and _file_sha1(cand) == sid:
+                    already = True
+                    break
+            if already:
+                out["already_present"] += 1
+                out["files"].append({"sha1": sid, "name": cand.name, "status": "already_present"})
+                continue
+            if target is None:
+                out["errors"] += 1
+                out["files"].append({"sha1": sid, "name": src.name, "status": "name_conflict"})
+                continue
+
+            tmp = target.with_name(f".{target.name}.part")
+            shutil.copy2(src, tmp)
+            os.replace(tmp, target)
+            out["copied"] += 1
+            out["files"].append({"sha1": sid, "name": target.name, "status": "copied"})
+        except Exception as e:
+            logger.warning("copy to selected dir failed for %s: %s", sid, e)
+            out["errors"] += 1
+            out["files"].append({"sha1": sid, "name": src.name, "status": "error"})
+
+    return out
+
+
 # ---------------------------
 # App
 # ---------------------------
@@ -734,310 +1033,819 @@ app = FastAPI(title="photo_ai search", version="0.1")
 
 
 @app.get("/", response_class=HTMLResponse)
-def index():
+def index(request: Request, tv: str = Query(default="", min_length=0)):
+    is_tv, tv_cookie = tv_mode_for(request, tv)
     mime_options = fetch_distinct_mimes()
     mime_options_html = "".join(
         f"<option value=\"{html_escape(m)}\">{html_escape(m)}</option>"
         for m in mime_options
     )
 
-    return f"""<!doctype html>
-<html lang="it-IT">
+    return html_page(f"""<!doctype html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Photo AI Search</title>
   <script src="https://unpkg.com/htmx.org@1.9.12"></script>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css" />
-    <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-    <script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/it.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css" />
+  <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+  <script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/it.js"></script>
   <style>
-    body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 20px; }}
-    .row {{ display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }}
-    input[type="text"] {{ width: 170px; padding: 10px 12px; border: 1px solid #ccc; border-radius: 10px; }}
-    #q {{ width: min(720px, 95vw); }}
-    input[type="number"] {{ width: 110px; padding: 10px 12px; border: 1px solid #ccc; border-radius: 10px; }}
-    .hint {{ color: #666; font-size: 12px; margin-top: 8px; }}
-    .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-top: 14px; }}
-    .card {{ border: 1px solid #ddd; border-radius: 12px; padding: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.05); }}
-    .card.selected {{ border-color: #d33; background: #fff5f5; box-shadow: 0 0 0 2px rgba(211, 51, 51, 0.15); }}
-    img.thumb {{ width: 100%; height: 180px; object-fit: contain; background: #f5f5f5; border-radius: 10px; }}
-    .small {{ color: #666; font-size: 12px; word-break: break-all; margin-top: 6px; }}
-    .dist {{ font-variant-numeric: tabular-nums; margin-top: 8px; }}
-    .topbar {{ display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }}
-    .badge {{ font-size: 12px; color: #333; background: #f3f3f3; border: 1px solid #e2e2e2; padding: 4px 8px; border-radius: 999px; }}
+    :root {{
+      --bg: #f5f6fb;
+      --bg-glow-1: rgba(124, 92, 255, .16);
+      --bg-glow-2: rgba(255, 106, 150, .12);
+      --surface: #ffffff;
+      --surface-2: #f0f2f9;
+      --text: #191b2a;
+      --muted: #6a7088;
+      --border: #e2e5f0;
+      --accent: #6c5cff;
+      --accent-2: #ff6a96;
+      --accent-soft: rgba(108, 92, 255, .12);
+      --ok: #16a36d;
+      --danger: #e5484d;
+      --danger-soft: rgba(229, 72, 77, .10);
+      --shadow: 0 1px 2px rgba(20, 22, 45, .05), 0 10px 30px rgba(20, 22, 45, .07);
+      --shadow-lift: 0 4px 10px rgba(20, 22, 45, .10), 0 18px 40px rgba(20, 22, 45, .14);
+      --radius: 16px;
+      color-scheme: light;
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #0d0f17;
+        --bg-glow-1: rgba(124, 92, 255, .22);
+        --bg-glow-2: rgba(255, 106, 150, .12);
+        --surface: #161925;
+        --surface-2: #1e2231;
+        --text: #e9ebf5;
+        --muted: #949bb3;
+        --border: #2a2f42;
+        --accent: #8d80ff;
+        --accent-2: #ff7aa2;
+        --accent-soft: rgba(141, 128, 255, .16);
+        --ok: #34c88a;
+        --danger: #ff6369;
+        --danger-soft: rgba(255, 99, 105, .14);
+        --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 10px 30px rgba(0, 0, 0, .25);
+        --shadow-lift: 0 4px 10px rgba(0, 0, 0, .35), 0 18px 40px rgba(0, 0, 0, .45);
+        color-scheme: dark;
+      }}
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(900px 500px at 10% -10%, var(--bg-glow-1), transparent 60%),
+        radial-gradient(800px 500px at 100% 0%, var(--bg-glow-2), transparent 60%),
+        var(--bg);
+      background-attachment: fixed;
+      min-height: 100vh;
+    }}
+    .wrap {{ max-width: 1440px; margin: 0 auto; padding: 28px 20px 120px; }}
+
+    /* Header */
+    header.hero {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 22px; }}
+    .brand {{ display: flex; align-items: center; gap: 14px; }}
+    .logo {{
+      width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      box-shadow: 0 8px 22px var(--accent-soft); color: #fff;
+    }}
+    h1 {{
+      margin: 0; font-size: clamp(24px, 3vw, 32px); letter-spacing: -.02em; font-weight: 800;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+    }}
+    .tagline {{ color: var(--muted); font-size: 13px; margin-top: 2px; }}
+    .chip {{
+      display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+      background: var(--surface); border: 1px solid var(--border); padding: 6px 12px; border-radius: 999px;
+    }}
+    .dot {{ width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(22,163,109,.18); }}
+
+    /* Panels */
+    .panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px; }}
+    .panel + .panel {{ margin-top: 16px; }}
+
+    /* Search bar */
+    .searchbar {{ display: flex; gap: 10px; flex-wrap: wrap; align-items: stretch; }}
+    .search-input {{ position: relative; flex: 1 1 420px; }}
+    .search-input svg {{ position: absolute; left: 16px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }}
+    #q {{
+      width: 100%; font-size: 16px; padding: 15px 16px 15px 48px; border-radius: 14px;
+      border: 1.5px solid var(--border); background: var(--surface-2); color: var(--text);
+      transition: border-color .15s, box-shadow .15s, background .15s;
+    }}
+    #q:focus {{ outline: none; border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 4px var(--accent-soft); }}
+
+    input[type="text"], input[type="number"], select {{
+      font: inherit; font-size: 14px; padding: 10px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      transition: border-color .15s, box-shadow .15s;
+    }}
+    input[type="text"]:focus, input[type="number"]:focus, select:focus {{
+      outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+    }}
+    input[type="number"] {{ width: 90px; }}
+    .field {{ display: flex; flex-direction: column; gap: 5px; min-width: 0; }}
+    .field > span {{ font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }}
+    .field input, .field select {{ width: 100%; }}
+    .inline-fields {{ display: flex; gap: 10px; align-items: end; }}
+
+    details.filters {{ margin-top: 14px; }}
+    details.filters > summary {{
+      cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 8px;
+      font-size: 13px; font-weight: 600; color: var(--accent); user-select: none;
+    }}
+    details.filters > summary::-webkit-details-marker {{ display: none; }}
+    details.filters > summary .chev {{ transition: transform .2s; }}
+    details.filters[open] > summary .chev {{ transform: rotate(90deg); }}
+    .filter-grid {{
+      display: grid; gap: 12px; margin-top: 14px;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    }}
+    .toggles {{ display: flex; gap: 16px; flex-wrap: wrap; align-items: center; margin-top: 12px; font-size: 14px; }}
+    .toggles label {{ display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }}
+    input[type="checkbox"] {{ accent-color: var(--accent); width: 16px; height: 16px; }}
+
+    /* Buttons */
+    .btn {{
+      font: inherit; font-size: 14px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;
+      padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); cursor: pointer;
+      transition: transform .08s, background .15s, border-color .15s, box-shadow .15s;
+    }}
+    .btn:hover:not(:disabled) {{ border-color: var(--accent); }}
+    .btn:active:not(:disabled) {{ transform: translateY(1px); }}
+    .btn:disabled {{ opacity: .45; cursor: not-allowed; }}
+    .btn-primary {{ border: none; color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 6px 18px var(--accent-soft); }}
+    .btn-primary:hover:not(:disabled) {{ filter: brightness(1.07); }}
+    .btn-danger {{ color: var(--danger); background: var(--danger-soft); border-color: transparent; }}
+    .btn-danger:hover:not(:disabled) {{ border-color: var(--danger); }}
+    .btn-ghost {{ background: transparent; border-color: transparent; color: var(--muted); }}
+    .btn-solid-danger {{ border: none; background: var(--danger); color: #fff; }}
+
+    /* Results */
+    /* Results bar: info on the left, navigation centered (same layout top and bottom) */
+    .results-head {{ display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; margin: 22px 2px 14px; }}
+    .results-foot {{ margin: 24px 2px 8px; }}
+    .results-count {{ font-size: 14px; color: var(--muted); white-space: nowrap; }}
+    .results-count b {{ color: var(--text); }}
+    .pager {{ display: flex; gap: 6px; align-items: center; justify-content: center; flex-wrap: wrap; }}
+    .pager .btn {{ padding: 8px 12px; }}
+    .pager .btn-icon {{ min-width: 44px; justify-content: center; font-variant-numeric: tabular-nums; }}
+    .pager-pos {{ font-size: 13px; font-weight: 600; color: var(--muted); padding: 0 6px; font-variant-numeric: tabular-nums; }}
+    @media (max-width: 900px) {{
+      .results-head {{ grid-template-columns: 1fr; justify-items: center; }}
+      .results-head > span:empty {{ display: none; }}
+    }}
+    .empty {{ text-align: center; color: var(--muted); padding: 48px 16px; border: 1.5px dashed var(--border); border-radius: var(--radius); margin-top: 22px; }}
+    /* Justified layout: same height per row, width proportional to the real aspect ratio (--r) */
+    .grid {{ --row-h: 210px; display: flex; flex-wrap: wrap; gap: 16px; }}
+    .grid::after {{ content: ""; flex: 10000 1 0px; }}
+    .card {{
+      flex: var(--r, 1) 1 calc(var(--r, 1) * var(--row-h)); min-width: 0;
+      position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      overflow: hidden; box-shadow: var(--shadow); transition: transform .18s ease, box-shadow .18s ease, border-color .18s;
+    }}
+    .card:hover {{ transform: translateY(-3px); box-shadow: var(--shadow-lift); }}
+    .card.selected {{ border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-lift); }}
+    .card.focused {{ animation: focus-pulse 2.2s ease-out; }}
+    @keyframes focus-pulse {{
+      0%, 35% {{ box-shadow: 0 0 0 4px var(--accent), var(--shadow-lift); }}
+      100% {{ box-shadow: 0 0 0 0 transparent, var(--shadow); }}
+    }}
+    .thumb-wrap {{ position: relative; aspect-ratio: var(--r, 1); background: var(--surface-2); overflow: hidden; }}
+    .thumb-wrap a {{ display: block; width: 100%; height: 100%; }}
+    .thumb {{ width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .35s ease; }}
+    .card:hover .thumb {{ transform: scale(1.04); }}
+    .thumb-video {{ display: grid; place-items: center; background: linear-gradient(135deg, #22263a, #0d0f17); color: #fff; font-size: 2.2rem; }}
+    .badge-video {{
+      position: absolute; right: 10px; bottom: 10px; font-size: 11px; font-weight: 700; letter-spacing: .05em;
+      background: rgba(0,0,0,.62); color: #fff; padding: 4px 8px; border-radius: 999px; pointer-events: none;
+    }}
+    .pick {{ position: absolute; top: 10px; left: 10px; z-index: 2; cursor: pointer; }}
+    .pick input {{ position: absolute; opacity: 0; pointer-events: none; }}
+    .pick-mark {{
+      width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+      background: rgba(255,255,255,.88); border: 2px solid rgba(0,0,0,.15); color: transparent;
+      box-shadow: 0 2px 8px rgba(0,0,0,.25); opacity: 0; transform: scale(.85);
+      transition: opacity .15s, transform .15s, background .15s;
+    }}
+    .card:hover .pick-mark, .pick input:focus-visible + .pick-mark, .selecting .pick-mark {{ opacity: 1; transform: scale(1); }}
+    .pick input:checked + .pick-mark {{ opacity: 1; transform: scale(1); background: var(--accent); border-color: #fff; color: #fff; }}
+    @media (hover: none) {{ .pick-mark {{ opacity: 1; transform: scale(1); }} }}
+    .meta {{ padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }}
+    .meta-date {{ font-weight: 600; font-variant-numeric: tabular-nums; }}
+    .meta-place {{ color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+    .meta-path {{ color: var(--muted); font-size: 11px; opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }}
+    .score {{ align-self: flex-start; margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--accent); background: var(--accent-soft); padding: 3px 8px; border-radius: 999px; font-variant-numeric: tabular-nums; }}
+
+    /* Image search */
+    .section-title {{ display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 16px; }}
+    .upload-row {{ display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }}
+    input[type="file"] {{ font: inherit; font-size: 14px; color: var(--muted); }}
+    input[type="file"]::file-selector-button {{
+      font: inherit; font-weight: 600; margin-right: 12px; padding: 9px 14px; border-radius: 10px;
+      border: 1px dashed var(--accent); background: var(--accent-soft); color: var(--accent); cursor: pointer;
+    }}
+
+    /* Loading */
+    .pa-loader {{ display: none; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }}
+    .pa-loader.htmx-request {{ display: inline-flex; }}
+    .spinner {{ width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin .7s linear infinite; }}
+    @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+
+    /* Selection bar */
+    .selbar {{
+      position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 140%); z-index: 50;
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center;
+      padding: 10px 12px 10px 18px; border-radius: 18px; max-width: calc(100vw - 32px);
+      background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(14px);
+      border: 1px solid var(--border); box-shadow: var(--shadow-lift);
+      transition: transform .25s cubic-bezier(.2,.9,.3,1.2);
+    }}
+    .selbar.show {{ transform: translate(-50%, 0); }}
+    .selbar .count {{ font-weight: 700; font-size: 14px; margin-right: 4px; }}
+    .selbar .count small {{ font-weight: 400; color: var(--muted); }}
+
+    /* Back to top */
+    .to-top {{
+      position: fixed; right: 22px; bottom: 22px; z-index: 40; width: 48px; height: 48px; border-radius: 50%;
+      display: grid; place-items: center; border: none; cursor: pointer; color: #fff;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: var(--shadow-lift);
+      opacity: 0; transform: translateY(16px); pointer-events: none; transition: opacity .2s, transform .2s;
+    }}
+    .to-top.show {{ opacity: 1; transform: none; pointer-events: auto; }}
+    @media (max-width: 600px) {{ .to-top {{ bottom: 86px; right: 14px; }} }}
+
+    /* Toast */
+    .toast {{
+      position: fixed; right: 20px; top: 20px; z-index: 60; max-width: min(440px, calc(100vw - 40px));
+      background: var(--surface); color: var(--text); border: 1px solid var(--border); border-left: 4px solid var(--ok);
+      padding: 12px 16px; border-radius: 12px; box-shadow: var(--shadow-lift); font-size: 14px;
+      opacity: 0; transform: translateY(-10px); transition: opacity .2s, transform .2s; pointer-events: none;
+    }}
+    .toast.show {{ opacity: 1; transform: none; }}
+    .toast.error {{ border-left-color: var(--danger); }}
+    .toast small {{ display: block; color: var(--muted); margin-top: 4px; word-break: break-all; }}
+
+    /* Dialog */
+    dialog {{
+      max-width: min(760px, 95vw); width: 95vw; border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 20px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lift);
+    }}
+    dialog::backdrop {{ background: rgba(10, 12, 20, .55); backdrop-filter: blur(3px); }}
+    dialog h3 {{ margin: 0 0 6px; }}
+    dialog .muted {{ color: var(--muted); font-size: 13px; margin: 0 0 10px; }}
+    #delete-list {{ max-height: 40vh; overflow: auto; margin: 0 0 16px; padding-left: 18px; font-size: 13px; color: var(--muted); }}
+    .dialog-actions {{ display: flex; justify-content: flex-end; gap: 10px; }}
+
+    .flatpickr-calendar {{ border-radius: 12px; }}
+
+    /* Slideshow launcher */
+    .results-actions {{ justify-self: end; display: flex; gap: 8px; }}
+    .seg {{ display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 16px; }}
+    .seg .btn[aria-pressed="true"] {{ border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }}
+    .seg-label {{ font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }}
+    #slideshow-dialog {{ max-width: min(560px, 95vw); }}
+    #slideshow-dialog .dialog-actions .btn {{ min-width: 110px; justify-content: center; }}
+
+    /* Keyboard / TV-remote focus must be clearly visible */
+    :focus-visible {{ outline: 3px solid var(--accent); outline-offset: 2px; }}
+    body.tv .wrap {{ zoom: 1.25; }}
+    body.tv :focus-visible {{ outline-width: 5px; outline-offset: 4px; }}
+    body.tv .btn {{ font-size: 16px; padding: 12px 20px; }}
+    body.tv .slideshow-btn {{ font-size: 18px; padding: 14px 26px; }}
+    body.tv #slideshow-dialog {{ zoom: 1.4; }}
+    body.tv .pick-mark {{ opacity: 1; transform: scale(1); }}
+    @media (max-width: 600px) {{
+      .wrap {{ padding: 18px 14px 120px; }}
+      .grid {{ --row-h: 130px; gap: 10px; }}
+      .meta {{ padding: 8px 10px 10px; font-size: 12px; }}
+      .meta-path {{ display: none; }}
+    }}
   </style>
 </head>
-<body>
-  <div class="topbar">
-    <h2 style="margin: 0;">Photo AI Search</h2>
-    <span class="badge">collection: {html_escape(COLLECTION)} • chroma: {html_escape(str(CHROMA_DIR))}</span>
-  </div>
-
-  <div class="row" style="margin-top: 12px;">
-        <form id="filters" hx-get="/api/search_html" hx-trigger="submit, change, keyup changed delay:350ms from:#q, keyup changed delay:350ms from:#folder" hx-target="#results" style="margin: 0; width: 100%; display: flex; flex-direction: column; gap: 10px;">
-            <div class="row">
-            <input
-                id="q"
-                type="text"
-                name="q"
-                placeholder="Search (e.g.: 'sunset on the sea', 'dog in the mountains'...)"
-                autocomplete="off"
-            />
-
-            <input id="folder" type="text" name="folder" placeholder="Path contains filter" style="width: 220px;" />
-            <select id="mime" name="mime" style="padding: 10px 12px; border: 1px solid #ccc; border-radius: 10px; min-width: 220px;">
-                <option value="" selected>All MIME types</option>
-                {mime_options_html}
-            </select>
-            <span style="flex-basis: 100%; height: 0;"></span>
-            <input id="city" type="text" name="city" placeholder="City" style="width: 160px;" />
-            <input id="region" type="text" name="region" placeholder="Region" style="width: 160px;" />
-            <input id="country_code" type="text" name="country_code" placeholder="Country code (e.g. IT)" style="width: 170px;" />
-            <span style="flex-basis: 100%; height: 0;"></span>
-            <input id="date_from" type="text" name="date_from" title="Date from" placeholder="DD/MM/YYYY" autocomplete="off" />
-            <input id="date_to" type="text" name="date_to" title="Date to" placeholder="DD/MM/YYYY" autocomplete="off" />
-            <span style="flex-basis: 100%; height: 0;"></span>
-
-            <label style="display:flex; align-items:center; gap:6px;"><input type="checkbox" name="has_caption_en" value="true" />caption EN</label>
-            <label style="display:flex; align-items:center; gap:6px;"><input type="checkbox" name="only_complete" value="true" />only complete</label>
-            </div>
-
-            <div class="row">
-                <input id="k" type="number" name="k" value="{DEFAULT_K}" min="1" max="{MAX_K}" title="Number of results (k)" />
-                <select id="sort_by" name="sort_by" style="padding: 10px 12px; border: 1px solid #ccc; border-radius: 10px;">
-                    <option value="semantic">Sort: semantic</option>
-                    <option value="date_desc">Sort: date ↓</option>
-                    <option value="date_asc" selected>Sort: date ↑</option>
-                </select>
-            </div>
-        </form>
-  </div>
-
-  <div class="hint">
-        Tip: text query + structured filters (date/geo/location). If query is empty, search only with SQLite filters.
-  </div>
-
-    <div class="row" style="margin-top: 8px;">
-        <button id="delete-selected-btn" type="button" style="padding: 8px 12px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer;" disabled>
-            Delete selected
-        </button>
-        <span id="selected-count" class="small" style="margin-top:0;">Selected: 0</span>
+<body class="{'tv' if is_tv else ''}">
+<div class="wrap">
+  <header class="hero">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3.5"/></svg>
+      </div>
+      <div>
+        <h1>Photo AI Search</h1>
+        <div class="tagline">Find moments in your archive by describing them</div>
+      </div>
     </div>
+    <span class="chip" title="Chroma: {html_escape(str(CHROMA_DIR))}"><span class="dot"></span>{html_escape(COLLECTION)}</span>
+  </header>
 
+  <section class="panel">
+    <form id="filters" hx-get="/api/search_html" hx-trigger="submit, change, keyup changed delay:350ms from:#q, keyup changed delay:350ms from:#folder" hx-target="#results" hx-indicator="#search-loader" style="margin:0;">
+      <div class="searchbar">
+        <div class="search-input">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="q" type="text" name="q" placeholder="Describe what you are looking for: 'sunset on the sea', 'dog in the mountains'…" autocomplete="off" />
+        </div>
+        <div class="inline-fields">
+          <label class="field"><span>Sort</span>
+            <select id="sort_by" name="sort_by">
+              <option value="semantic">Relevance</option>
+              <option value="date_desc">Newest first</option>
+              <option value="date_asc" selected>Oldest first</option>
+            </select>
+          </label>
+          <label class="field"><span>Per page</span>
+            <input id="k" type="number" name="k" value="{DEFAULT_K}" min="1" max="{MAX_K}" title="Number of results per page" />
+          </label>
+        </div>
+      </div>
+
+      <details class="filters" id="more-filters">
+        <summary>
+          <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></svg>
+          Filters: date, place, folder, type
+        </summary>
+        <div class="filter-grid">
+          <label class="field"><span>From</span><input id="date_from" type="text" name="date_from" placeholder="DD/MM/YYYY" autocomplete="off" /></label>
+          <label class="field"><span>To</span><input id="date_to" type="text" name="date_to" placeholder="DD/MM/YYYY" autocomplete="off" /></label>
+          <label class="field"><span>City</span><input id="city" type="text" name="city" placeholder="e.g. Roma" /></label>
+          <label class="field"><span>Region</span><input id="region" type="text" name="region" placeholder="e.g. Lazio" /></label>
+          <label class="field"><span>Country code</span><input id="country_code" type="text" name="country_code" placeholder="e.g. IT" /></label>
+          <label class="field"><span>Path contains</span><input id="folder" type="text" name="folder" placeholder="e.g. 2024/08" /></label>
+          <label class="field"><span>Type</span>
+            <select id="mime" name="mime">
+              <option value="" selected>All types</option>
+              {mime_options_html}
+            </select>
+          </label>
+        </div>
+        <div class="toggles">
+          <label><input type="checkbox" name="has_caption_en" value="true" />With English caption</label>
+          <label><input type="checkbox" name="only_complete" value="true" />Only fully processed</label>
+        </div>
+      </details>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2 class="section-title">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></svg>
+      Search by image
+    </h2>
+    <form hx-post="/api/search_by_image_html" hx-target="#results_img" hx-encoding="multipart/form-data" hx-indicator="#img-loader">
+      <div class="upload-row">
+        <input type="file" name="file" accept="image/*" />
+        <label class="field" style="flex-direction:row; align-items:center; gap:8px;"><span>Results</span>
+          <input type="number" name="k" value="{DEFAULT_K}" min="1" max="{MAX_K}" />
+        </label>
+        <button type="submit" class="btn btn-primary">Find similar</button>
+        <span class="pa-loader" id="img-loader"><span class="spinner"></span>Searching…</span>
+      </div>
+    </form>
+    <div id="results_img" style="margin-top: 16px;"></div>
+  </section>
+
+  <div class="results-head" style="margin-bottom:0;">
+    <span class="pa-loader" id="search-loader"><span class="spinner"></span>Searching…</span>
+  </div>
   <div id="results"></div>
 
-  <hr style="margin: 18px 0; border: none; border-top: 1px solid #eee;" />
+</div>
 
-    <h3 style="margin: 0 0 10px;">Search by image (upload)</h3>
-  <form hx-post="/api/search_by_image_html" hx-target="#results_img" hx-encoding="multipart/form-data">
-    <div class="row">
-      <input type="file" name="file" accept="image/*" />
-      <input type="number" name="k" value="{DEFAULT_K}" min="1" max="{MAX_K}" />
-      <button type="submit" style="padding: 10px 12px; border-radius: 10px; border: 1px solid #ccc; background: white; cursor: pointer;">Search</button>
-    </div>
-  </form>
-  <div id="results_img"></div>
+<div class="selbar" id="selbar" role="region" aria-label="Selection">
+  <span class="count" id="selected-count">0 selected</span>
+  <button id="copy-selected-btn" type="button" class="btn btn-primary" title="Copy the original files to {html_escape(str(SELECTED_DIR))}">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
+    Copy to folder
+  </button>
+  <button id="slideshow-selected-btn" type="button" class="btn" title="Slideshow of the selected photos">▶ Slideshow</button>
+  <button id="clear-selected-btn" type="button" class="btn btn-ghost">Clear</button>
+  <button id="delete-selected-btn" type="button" class="btn btn-danger">Delete…</button>
+</div>
 
-    <dialog id="delete-dialog" style="max-width: min(860px, 95vw); width: 95vw; border: 1px solid #ddd; border-radius: 12px; padding: 14px;">
-        <h3 style="margin: 0 0 8px;">Confirm deletion</h3>
-        <div class="small" style="margin: 0 0 8px;">You are about to delete these images from disk, SQLite, Chroma, and thumbnails:</div>
-        <ul id="delete-list" style="max-height: 40vh; overflow: auto; margin: 0 0 12px 18px;"></ul>
-        <div class="row" style="justify-content: flex-end;">
-            <button id="delete-cancel-btn" type="button" style="padding: 8px 12px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer;">Cancel</button>
-            <button id="delete-confirm-btn" type="button" style="padding: 8px 12px; border-radius: 10px; border: 1px solid #c33; background: #d33; color: #fff; cursor: pointer;">Confirm deletion</button>
-        </div>
-    </dialog>
+<button type="button" class="to-top" id="to-top" title="Back to top" aria-label="Back to top">
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+</button>
 
-    <script>
-        (function () {{
-            if (!window.flatpickr) return;
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-            if (window.flatpickr.l10ns && window.flatpickr.l10ns.it) {{
-                window.flatpickr.localize(window.flatpickr.l10ns.it);
-            }}
+<dialog id="slideshow-dialog">
+  <h3>Slideshow</h3>
+  <p class="muted" id="slideshow-what"></p>
+  <div class="seg-label">Interval</div>
+  <div class="seg" data-opt="interval">
+    <button type="button" class="btn" data-val="5">5 s</button>
+    <button type="button" class="btn" data-val="8">8 s</button>
+    <button type="button" class="btn" data-val="15">15 s</button>
+    <button type="button" class="btn" data-val="30">30 s</button>
+  </div>
+  <div class="seg-label">Order</div>
+  <div class="seg" data-opt="order">
+    <button type="button" class="btn" data-val="original">As listed</button>
+    <button type="button" class="btn" data-val="shuffle">Shuffle</button>
+  </div>
+  <div class="seg-label">Videos</div>
+  <div class="seg" data-opt="videos">
+    <button type="button" class="btn" data-val="skip">Skip</button>
+    <button type="button" class="btn" data-val="play">Play</button>
+  </div>
+  <div class="dialog-actions">
+    <button id="slideshow-cancel-btn" type="button" class="btn">Cancel</button>
+    <button id="slideshow-start-btn" type="button" class="btn btn-primary">▶ Start</button>
+  </div>
+</dialog>
 
-            const opts = {{
-                allowInput: true,
-                dateFormat: "Y-m-d",
-                altInput: true,
-                altFormat: "d/m/Y",
-            }};
+<dialog id="delete-dialog">
+  <h3>Delete these files?</h3>
+  <p class="muted">They will be removed from disk, SQLite, Chroma and the thumbnail cache. This cannot be undone.</p>
+  <ul id="delete-list"></ul>
+  <div class="dialog-actions">
+    <button id="delete-cancel-btn" type="button" class="btn">Cancel</button>
+    <button id="delete-confirm-btn" type="button" class="btn btn-solid-danger">Delete permanently</button>
+  </div>
+</dialog>
 
-            const fpDateFrom = window.flatpickr("#date_from", opts);
-            const fpDateTo = window.flatpickr("#date_to", opts);
+<script>
+  (function () {{
+    const STORE_KEY = "photoai.selected";
+    const SELECTED_DIR = {json.dumps(str(SELECTED_DIR))};
 
-            const selected = new Map();
-            const selectedCount = document.getElementById("selected-count");
-            const deleteBtn = document.getElementById("delete-selected-btn");
-            const dialog = document.getElementById("delete-dialog");
-            const deleteList = document.getElementById("delete-list");
-            const deleteCancelBtn = document.getElementById("delete-cancel-btn");
-            const deleteConfirmBtn = document.getElementById("delete-confirm-btn");
-            const results = document.getElementById("results");
-            const filters = document.getElementById("filters");
-            const qInput = document.getElementById("q");
-            const sortByInput = document.getElementById("sort_by");
+    let fpDateFrom = null, fpDateTo = null;
+    if (window.flatpickr) {{
+      if (window.flatpickr.l10ns && window.flatpickr.l10ns.it) window.flatpickr.localize(window.flatpickr.l10ns.it);
+      const opts = {{ allowInput: true, dateFormat: "Y-m-d", altInput: true, altFormat: "d/m/Y" }};
+      fpDateFrom = window.flatpickr("#date_from", opts);
+      fpDateTo = window.flatpickr("#date_to", opts);
+    }}
 
-            function updateSelectionUI() {{
-                const n = selected.size;
-                if (selectedCount) selectedCount.textContent = `Selected: ${{n}}`;
-                if (deleteBtn) deleteBtn.disabled = n === 0;
-            }}
+    const selected = new Map();
+    const $ = (id) => document.getElementById(id);
+    const selbar = $("selbar");
+    const selectedCount = $("selected-count");
+    const copyBtn = $("copy-selected-btn");
+    const clearBtn = $("clear-selected-btn");
+    const deleteBtn = $("delete-selected-btn");
+    const dialog = $("delete-dialog");
+    const deleteList = $("delete-list");
+    const deleteCancelBtn = $("delete-cancel-btn");
+    const deleteConfirmBtn = $("delete-confirm-btn");
+    const filters = $("filters");
+    const qInput = $("q");
+    const sortByInput = $("sort_by");
+    const toastEl = $("toast");
 
-            function applySelectionToDOM() {{
-                if (!results) return;
-                const checks = results.querySelectorAll("input.photo-select[type='checkbox']");
-                checks.forEach((cb) => {{
-                    const sid = cb.getAttribute("data-sha1") || "";
-                    cb.checked = selected.has(sid);
-                    const card = cb.closest(".card");
-                    if (card) card.classList.toggle("selected", cb.checked);
-                }});
-            }}
+    function loadSelection() {{
+      try {{
+        const raw = sessionStorage.getItem(STORE_KEY);
+        if (!raw) return;
+        JSON.parse(raw).forEach((it) => {{ if (it && it.sha1) selected.set(it.sha1, it); }});
+      }} catch (e) {{}}
+    }}
+    function saveSelection() {{
+      try {{ sessionStorage.setItem(STORE_KEY, JSON.stringify(Array.from(selected.values()))); }} catch (e) {{}}
+    }}
 
-            function openDeleteDialog() {{
-                if (!dialog || !deleteList || selected.size === 0) return;
-                deleteList.innerHTML = "";
-                Array.from(selected.values()).forEach((item) => {{
-                    const li = document.createElement("li");
-                    li.textContent = item.path || item.sha1;
-                    deleteList.appendChild(li);
-                }});
-                if (typeof dialog.showModal === "function") {{
-                    dialog.showModal();
-                }} else {{
-                    alert("Confirm deletion:\\n" + Array.from(selected.values()).map((x) => x.path || x.sha1).join("\\n"));
-                }}
-            }}
+    let toastTimer = null;
+    function toast(msg, detail, isError) {{
+      if (!toastEl) return;
+      toastEl.textContent = msg;
+      if (detail) {{
+        const s = document.createElement("small");
+        s.textContent = detail;
+        toastEl.appendChild(s);
+      }}
+      toastEl.classList.toggle("error", !!isError);
+      toastEl.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove("show"), isError ? 8000 : 5000);
+    }}
 
-            async function confirmDelete() {{
-                if (selected.size === 0) return;
-                const ids = Array.from(selected.keys());
-                deleteConfirmBtn.disabled = true;
-                try {{
-                    const res = await fetch("/api/delete_images", {{
-                        method: "POST",
-                        headers: {{ "Content-Type": "application/json" }},
-                        body: JSON.stringify({{ ids }}),
-                    }});
-                    if (!res.ok) {{
-                        const txt = await res.text();
-                        throw new Error(txt || `HTTP ${{res.status}}`);
-                    }}
-                    const payload = await res.json();
-                    if (dialog && typeof dialog.close === "function") dialog.close();
-                    selected.clear();
-                    updateSelectionUI();
-                    if (filters && window.htmx) {{
-                        window.htmx.trigger(filters, "change");
-                    }}
-                    alert(`Deletion completed.\\nDB: ${{payload.deleted_db}} | Chroma: ${{payload.deleted_chroma}} | Files: ${{payload.deleted_files}} | Thumbs: ${{payload.deleted_thumbs}}`);
-                }} catch (err) {{
-                    alert("Deletion error: " + (err?.message || err));
-                }} finally {{
-                    deleteConfirmBtn.disabled = false;
-                }}
-            }}
+    function updateSelectionUI() {{
+      const n = selected.size;
+      if (selectedCount) selectedCount.textContent = `${{n}} selected`;
+      if (selbar) selbar.classList.toggle("show", n > 0);
+      document.body.classList.toggle("selecting", n > 0);
+      saveSelection();
+    }}
 
-            if (results) {{
-                results.addEventListener("change", (ev) => {{
-                    const target = ev.target;
-                    if (!(target instanceof HTMLInputElement)) return;
-                    if (!target.classList.contains("photo-select")) return;
-                    const sid = target.getAttribute("data-sha1") || "";
-                    const path = target.getAttribute("data-path") || sid;
-                    if (!sid) return;
-                    if (target.checked) selected.set(sid, {{ sha1: sid, path }});
-                    else selected.delete(sid);
-                    const card = target.closest(".card");
-                    if (card) card.classList.toggle("selected", target.checked);
-                    updateSelectionUI();
-                }});
-            }}
+    function applySelectionToDOM() {{
+      document.querySelectorAll("input.photo-select[type='checkbox']").forEach((cb) => {{
+        const sid = cb.getAttribute("data-sha1") || "";
+        cb.checked = selected.has(sid);
+        const card = cb.closest(".card");
+        if (card) card.classList.toggle("selected", cb.checked);
+      }});
+    }}
 
-            if (deleteBtn) deleteBtn.addEventListener("click", openDeleteDialog);
-            if (deleteCancelBtn) deleteCancelBtn.addEventListener("click", () => {{ if (dialog?.close) dialog.close(); }});
-            if (deleteConfirmBtn) deleteConfirmBtn.addEventListener("click", confirmDelete);
+    function clearSelection() {{
+      selected.clear();
+      applySelectionToDOM();
+      updateSelectionUI();
+    }}
 
-            document.body.addEventListener("htmx:afterSwap", (ev) => {{
-                const target = ev?.detail?.target;
-                if (target && target.id === "results") applySelectionToDOM();
-            }});
+    document.addEventListener("change", (ev) => {{
+      const target = ev.target;
+      if (!(target instanceof HTMLInputElement) || !target.classList.contains("photo-select")) return;
+      const sid = target.getAttribute("data-sha1") || "";
+      if (!sid) return;
+      const path = target.getAttribute("data-path") || sid;
+      if (target.checked) selected.set(sid, {{ sha1: sid, path }});
+      else selected.delete(sid);
+      // The same photo can appear in both result grids: keep them in sync.
+      applySelectionToDOM();
+      updateSelectionUI();
+    }});
 
-            function syncSortWithSemanticQuery() {{
-                if (!(qInput instanceof HTMLInputElement) || !(sortByInput instanceof HTMLSelectElement)) return;
-                const hasQuery = !!(qInput.value || "").trim();
-                if (hasQuery && sortByInput.value !== "semantic") {{
-                    sortByInput.value = "semantic";
-                }} else if (!hasQuery && sortByInput.value === "semantic") {{
-                    sortByInput.value = "date_asc";
-                }}
-            }}
+    async function copySelected() {{
+      if (selected.size === 0) return;
+      const ids = Array.from(selected.keys());
+      copyBtn.disabled = true;
+      try {{
+        const res = await fetch("/api/copy_selected", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ ids }}),
+        }});
+        if (!res.ok) throw new Error((await res.text()) || `HTTP ${{res.status}}`);
+        const r = await res.json();
+        const parts = [`${{r.copied}} copied`];
+        if (r.already_present) parts.push(`${{r.already_present}} already there`);
+        if (r.missing) parts.push(`${{r.missing}} not found`);
+        if (r.errors) parts.push(`${{r.errors}} failed`);
+        const failed = (r.missing || 0) + (r.errors || 0);
+        toast(parts.join(" · "), r.dest_dir, failed > 0);
+        if (failed === 0) clearSelection();
+      }} catch (err) {{
+        toast("Copy failed", String(err?.message || err), true);
+      }} finally {{
+        copyBtn.disabled = false;
+      }}
+    }}
 
-            if (qInput instanceof HTMLInputElement) {{
-                qInput.addEventListener("input", syncSortWithSemanticQuery);
-            }}
+    function openDeleteDialog() {{
+      if (!dialog || !deleteList || selected.size === 0) return;
+      deleteList.innerHTML = "";
+      Array.from(selected.values()).forEach((item) => {{
+        const li = document.createElement("li");
+        li.textContent = item.path || item.sha1;
+        deleteList.appendChild(li);
+      }});
+      dialog.showModal();
+    }}
 
-            function restoreFromUrlAndSearch() {{
-                let params = new URLSearchParams(window.location.search || "");
-                if (params.has("ret")) {{
-                    const nested = new URLSearchParams(params.get("ret") || "");
-                    if (nested.toString()) params = nested;
-                }}
-                if (!params.toString()) return;
+    async function confirmDelete() {{
+      if (selected.size === 0) return;
+      const ids = Array.from(selected.keys());
+      deleteConfirmBtn.disabled = true;
+      try {{
+        const res = await fetch("/api/delete_images", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ ids }}),
+        }});
+        if (!res.ok) throw new Error((await res.text()) || `HTTP ${{res.status}}`);
+        const p = await res.json();
+        dialog.close();
+        clearSelection();
+        // Drop deleted cards from the image-search grid, then reload the text/filter
+        // results on the page the user was on (the server clamps it if it no longer exists).
+        ids.forEach((sid) => {{
+          document.querySelectorAll(`#results_img input.photo-select[data-sha1="${{sid}}"]`).forEach((cb) => cb.closest(".card")?.remove());
+        }});
+        if (filters && window.htmx && $("results").innerHTML.trim()) {{
+          const head = document.querySelector("#results [data-page]");
+          const page = head ? head.getAttribute("data-page") : "1";
+          const params = new URLSearchParams(new FormData(filters));
+          params.set("page", page || "1");
+          window.htmx.ajax("GET", "/api/search_html?" + params.toString(), {{ target: "#results", swap: "innerHTML" }});
+        }}
+        toast("Deletion completed", `DB: ${{p.deleted_db}} · Chroma: ${{p.deleted_chroma}} · Files: ${{p.deleted_files}} · Thumbs: ${{p.deleted_thumbs}}`);
+      }} catch (err) {{
+        toast("Deletion error", String(err?.message || err), true);
+      }} finally {{
+        deleteConfirmBtn.disabled = false;
+      }}
+    }}
 
-                const setValue = (id, key) => {{
-                    const el = document.getElementById(id);
-                    if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
-                    if (!params.has(key)) return;
-                    el.value = params.get(key) || "";
-                }};
+    const toTop = $("to-top");
+    const onScroll = () => toTop.classList.toggle("show", window.scrollY > 300);
+    window.addEventListener("scroll", onScroll, {{ passive: true }});
+    toTop.addEventListener("click", () => window.scrollTo({{ top: 0, behavior: "smooth" }}));
+    onScroll();
 
-                setValue("q", "q");
-                setValue("folder", "folder");
-                setValue("mime", "mime");
-                setValue("city", "city");
-                setValue("region", "region");
-                setValue("country_code", "country_code");
-                setValue("date_from", "date_from");
-                setValue("date_to", "date_to");
-                setValue("k", "k");
-                setValue("sort_by", "sort_by");
+    copyBtn.addEventListener("click", copySelected);
+    clearBtn.addEventListener("click", clearSelection);
+    deleteBtn.addEventListener("click", openDeleteDialog);
+    deleteCancelBtn.addEventListener("click", () => dialog.close());
+    deleteConfirmBtn.addEventListener("click", confirmDelete);
 
-                const restoreDate = (fp, key) => {{
-                    if (!fp || !params.has(key)) return;
-                    const v = params.get(key) || "";
-                    if (!v) return;
-                    fp.setDate(v, false, "Y-m-d");
-                }};
-                restoreDate(fpDateFrom, "date_from");
-                restoreDate(fpDateTo, "date_to");
+    // Coming back from /photo or /viewer: scroll to the photo that was open (only once).
+    let focusSha1 = (new URLSearchParams(window.location.search || "").get("focus") || "").toLowerCase();
+    function focusReturnedPhoto() {{
+      if (!/^[0-9a-f]{{40}}$/.test(focusSha1)) return;
+      const cb = document.querySelector(`#results input.photo-select[data-sha1="${{focusSha1}}"]`);
+      focusSha1 = "";
+      const card = cb ? cb.closest(".card") : null;
+      if (!card) return;
+      card.scrollIntoView({{ block: "center", behavior: "instant" }});
+      card.classList.add("focused");
+      setTimeout(() => card.classList.remove("focused"), 2200);
+      // Drop focus from the URL so a reload doesn't jump again.
+      try {{
+        const url = new URL(window.location.href);
+        url.searchParams.delete("focus");
+        history.replaceState(history.state, "", url);
+      }} catch (e) {{}}
+    }}
 
-                const setChecked = (name, key) => {{
-                    const el = document.querySelector(`input[name="${{name}}"]`);
-                    if (!(el instanceof HTMLInputElement)) return;
-                    const v = (params.get(key) || "").toLowerCase();
-                    el.checked = v === "true" || v === "1" || v === "on" || v === "yes";
-                }};
+    document.body.addEventListener("htmx:afterSwap", (ev) => {{
+      const target = ev?.detail?.target;
+      if (target && (target.id === "results" || target.id === "results_img")) applySelectionToDOM();
+      if (target && target.id === "results") focusReturnedPhoto();
+    }});
 
-                setChecked("has_caption_en", "has_caption_en");
-                setChecked("only_complete", "only_complete");
+    function syncSortWithSemanticQuery() {{
+      if (!(qInput instanceof HTMLInputElement) || !(sortByInput instanceof HTMLSelectElement)) return;
+      const hasQuery = !!(qInput.value || "").trim();
+      if (hasQuery && sortByInput.value !== "semantic") sortByInput.value = "semantic";
+      else if (!hasQuery && sortByInput.value === "semantic") sortByInput.value = "date_asc";
+    }}
+    if (qInput instanceof HTMLInputElement) qInput.addEventListener("input", syncSortWithSemanticQuery);
 
-                const target = "/api/search_html?" + params.toString();
-                if (window.htmx) {{
-                    window.htmx.ajax("GET", target, {{ target: "#results", swap: "innerHTML" }});
-                }}
-            }}
+    function restoreFromUrlAndSearch() {{
+      let params = new URLSearchParams(window.location.search || "");
+      // ?tv=1 / ?tv=0 is handled server-side (and remembered in a cookie).
+      if (params.has("tv")) {{
+        params.delete("tv");
+        try {{
+          const url = new URL(window.location.href);
+          url.searchParams.delete("tv");
+          history.replaceState(history.state, "", url);
+        }} catch (e) {{}}
+      }}
+      if (params.has("ret")) {{
+        const nested = new URLSearchParams(params.get("ret") || "");
+        if (nested.toString()) params = nested;
+      }}
+      if (!params.toString()) return;
 
-            restoreFromUrlAndSearch();
-            syncSortWithSemanticQuery();
+      const setValue = (id, key) => {{
+        const el = document.getElementById(id);
+        if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+        if (!params.has(key)) return;
+        el.value = params.get(key) || "";
+      }};
+      ["q", "folder", "mime", "city", "region", "country_code", "date_from", "date_to", "k", "sort_by"]
+        .forEach((key) => setValue(key, key));
 
-            updateSelectionUI();
-        }})();
-    </script>
+      const restoreDate = (fp, key) => {{
+        if (!fp || !params.has(key)) return;
+        const v = params.get(key) || "";
+        if (v) fp.setDate(v, false, "Y-m-d");
+      }};
+      restoreDate(fpDateFrom, "date_from");
+      restoreDate(fpDateTo, "date_to");
+
+      const setChecked = (name) => {{
+        const el = document.querySelector(`input[name="${{name}}"]`);
+        if (!(el instanceof HTMLInputElement)) return;
+        const v = (params.get(name) || "").toLowerCase();
+        el.checked = v === "true" || v === "1" || v === "on" || v === "yes";
+      }};
+      setChecked("has_caption_en");
+      setChecked("only_complete");
+
+      const hasFilter = ["folder", "mime", "city", "region", "country_code", "date_from", "date_to"]
+        .some((key) => (params.get(key) || "").trim() !== "")
+        || ["has_caption_en", "only_complete"].some((key) => (params.get(key) || "") === "true");
+      const details = $("more-filters");
+      if (details && hasFilter) details.open = true;
+
+      if (window.htmx) {{
+        window.htmx.ajax("GET", "/api/search_html?" + params.toString(), {{ target: "#results", swap: "innerHTML", indicator: "#search-loader" }});
+      }}
+    }}
+
+    // ---- Slideshow launcher ----
+    const SLIDE_PREF_KEY = "photoai.slideshow";
+    const slideDialog = $("slideshow-dialog");
+    const slideStartBtn = $("slideshow-start-btn");
+    const slideshowSelectedBtn = $("slideshow-selected-btn");
+    let slideTarget = null;  // {{ ctx, back, label }} or {{ ids, back, label }}
+
+    function slidePrefs() {{
+      let p = {{}};
+      try {{ p = JSON.parse(localStorage.getItem(SLIDE_PREF_KEY) || "{{}}") || {{}}; }} catch (e) {{}}
+      return {{
+        interval: String(p.interval || "8"),
+        order: p.order === "shuffle" ? "shuffle" : "original",
+        videos: p.videos === "play" ? "play" : "skip",
+        info: p.info === "0" ? "0" : "1",
+      }};
+    }}
+    function renderSlidePrefs() {{
+      const p = slidePrefs();
+      slideDialog.querySelectorAll(".seg").forEach((seg) => {{
+        const opt = seg.getAttribute("data-opt");
+        let matched = false;
+        seg.querySelectorAll(".btn").forEach((b) => {{
+          const on = b.getAttribute("data-val") === p[opt];
+          matched = matched || on;
+          b.setAttribute("aria-pressed", on ? "true" : "false");
+        }});
+        // Interval changed from the slideshow (e.g. 10 s): preselect the closest button.
+        if (!matched && opt === "interval") {{
+          const btns = Array.from(seg.querySelectorAll(".btn"));
+          const n = parseInt(p.interval, 10) || 8;
+          const best = btns.reduce((a, b) => Math.abs(+b.dataset.val - n) < Math.abs(+a.dataset.val - n) ? b : a);
+          best.setAttribute("aria-pressed", "true");
+        }}
+      }});
+    }}
+    slideDialog.querySelectorAll(".seg .btn").forEach((b) => {{
+      b.addEventListener("click", () => {{
+        const seg = b.closest(".seg");
+        const opt = seg.getAttribute("data-opt");
+        const p = (() => {{ try {{ return JSON.parse(localStorage.getItem(SLIDE_PREF_KEY) || "{{}}") || {{}}; }} catch (e) {{ return {{}}; }} }})();
+        p[opt] = b.getAttribute("data-val");
+        try {{ localStorage.setItem(SLIDE_PREF_KEY, JSON.stringify(p)); }} catch (e) {{}}
+        renderSlidePrefs();
+      }});
+    }});
+
+    function openSlideshowDialog(target) {{
+      slideTarget = target;
+      $("slideshow-what").textContent = target.label || "";
+      renderSlidePrefs();
+      slideDialog.showModal();
+      slideStartBtn.focus();
+    }}
+
+    async function startSlideshow() {{
+      if (!slideTarget) return;
+      let ctx = slideTarget.ctx || "";
+      slideStartBtn.disabled = true;
+      try {{
+        if (!ctx && slideTarget.ids) {{
+          const res = await fetch("/api/slideshow_context", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ ids: slideTarget.ids }}),
+          }});
+          if (!res.ok) throw new Error((await res.text()) || `HTTP ${{res.status}}`);
+          ctx = (await res.json()).ctx;
+        }}
+        const p = slidePrefs();
+        const params = new URLSearchParams({{
+          ctx, interval: p.interval, order: p.order, videos: p.videos, back: slideTarget.back || "/",
+        }});
+        window.location.href = "/slideshow?" + params.toString();
+      }} catch (err) {{
+        toast("Cannot start the slideshow", String(err?.message || err), true);
+        slideStartBtn.disabled = false;
+      }}
+    }}
+
+    document.addEventListener("click", (ev) => {{
+      const btn = ev.target instanceof Element ? ev.target.closest(".slideshow-btn") : null;
+      if (!btn) return;
+      const head = btn.closest(".results-head");
+      const count = head ? (head.querySelector(".results-count b:last-of-type")?.textContent || "") : "";
+      openSlideshowDialog({{
+        ctx: btn.getAttribute("data-ctx") || "",
+        back: btn.getAttribute("data-back") || "/",
+        label: count ? `All ${{count}} results of the current search.` : "All results of the current search.",
+      }});
+    }});
+    slideshowSelectedBtn.addEventListener("click", () => {{
+      if (selected.size === 0) return;
+      const head = document.querySelector("#results .slideshow-btn");
+      openSlideshowDialog({{
+        ids: Array.from(selected.keys()),
+        back: head ? (head.getAttribute("data-back") || "/") : "/",
+        label: `${{selected.size}} selected photo${{selected.size === 1 ? "" : "s"}}.`,
+      }});
+    }});
+    slideStartBtn.addEventListener("click", startSlideshow);
+    $("slideshow-cancel-btn").addEventListener("click", () => slideDialog.close());
+    window.addEventListener("pageshow", () => {{ slideStartBtn.disabled = false; }});
+
+    loadSelection();
+    restoreFromUrlAndSearch();
+    syncSortWithSemanticQuery();
+    updateSelectionUI();
+  }})();
+</script>
 </body>
 </html>
-"""
+""", tv_cookie)
 
 
 def render_cards(
@@ -1045,6 +1853,7 @@ def render_cards(
     dists: List[Optional[float]],
     metas: List[Dict[str, Any]],
     return_query: str = "",
+    full_ctx: Optional[str] = None,
 ) -> str:
     rows_data: List[Dict[str, Any]] = []
     for _id, dist, meta in zip(ids, dists, metas):
@@ -1070,12 +1879,21 @@ def render_cards(
 
         taken_at = meta.get("taken_at")
         if isinstance(taken_at, (int, float)):
-            taken_at_str = time.strftime("%d/%m/%Y %H:%M:%S", time.gmtime(taken_at))
+            taken_at_str = time.strftime("%d/%m/%Y %H:%M", time.gmtime(taken_at))
         else:
-            taken_at_str = "?"
+            taken_at_str = "Unknown date"
 
         place_name = meta.get("place_name") or ""
-        dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "-"
+        dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else ""
+
+        # Initial aspect ratio from DB dimensions; corrected client-side from the
+        # (EXIF-oriented) thumbnail once it loads.
+        try:
+            w, h = float(meta.get("w") or 0), float(meta.get("h") or 0)
+            ratio = w / h if w > 0 and h > 0 else (16 / 9 if is_vid else 1.0)
+        except (TypeError, ValueError):
+            ratio = 1.0
+        ratio = min(max(ratio, 0.4), 3.0)
 
         rows_data.append(
             {
@@ -1086,13 +1904,14 @@ def render_cards(
                 "place_name": str(place_name),
                 "has_thumb": thumb is not None,
                 "is_video": is_vid,
+                "ratio": ratio,
             }
         )
 
     if not rows_data:
-        return "<div class='small'>No results (or files not accessible / outside PHOTOS_DIR).</div>"
+        return "<div class='empty'>No results (or files not accessible / outside PHOTOS_DIR).</div>"
 
-    ctx = store_search_context([r["sha1"] for r in rows_data])
+    ctx = store_search_context([r["sha1"] for r in rows_data], full=full_ctx)
     cards = []
     for idx, row in enumerate(rows_data):
         sid = row["sha1"]
@@ -1101,28 +1920,41 @@ def render_cards(
             detail_href += f"&ret={quote_plus(return_query)}"
 
         if row["has_thumb"]:
-            thumb_html = f'<img class="thumb" src="/thumb/{html_escape(sid)}.jpg" alt="thumb" loading="lazy">'
+            thumb_html = (
+                f'<img class="thumb" src="/thumb/{html_escape(sid)}.jpg" alt="" loading="lazy" '
+                'onload="if(this.naturalHeight){var r=Math.min(Math.max(this.naturalWidth/this.naturalHeight,.4),3);'
+                'this.closest(\'.card\').style.setProperty(\'--r\',r.toFixed(4));}">'
+            )
         else:
             # Video without a pre-generated thumbnail
-            thumb_html = (
-                '<div class="thumb" style="display:flex;align-items:center;justify-content:center;'
-                'background:#111;color:#fff;font-size:2rem;">&#9654;</div>'
-            )
+            thumb_html = '<div class="thumb thumb-video">&#9654;</div>'
+        video_badge = '<span class="badge-video">VIDEO</span>' if row["is_video"] else ""
+        place_html = (
+            f'<div class="meta-place" title="{html_escape(row["place_name"])}">{html_escape(row["place_name"])}</div>'
+            if row["place_name"] else ""
+        )
+        score_html = (
+            f'<span class="score" title="Semantic distance (lower is closer)">dist {row["dist_str"]}</span>'
+            if row["dist_str"] else ""
+        )
+        path_esc = html_escape(str(row["display_path"]))
         cards.append(f"""
-          <div class="card">
-                        <label class="small" style="display:flex; align-items:center; gap:6px; margin-top:0;">
-                            <input type="checkbox" class="photo-select" data-sha1="{html_escape(sid)}" data-path="{html_escape(str(row['display_path']))}" />
-                            select
-                        </label>
-                        <a href="{detail_href}">
-              {thumb_html}
-            </a>
-                        <div class="dist"><b>dist</b>: {row['dist_str']}</div>
-            <div class="small">{html_escape(row['display_path'])}</div>
-                                                <div class="small">date: {html_escape(row['taken_at_str'])}</div>
-                                                <div class="small">place: {html_escape(row['place_name'])}</div>
-          </div>
-        """)
+<div class="card" style="--r:{row['ratio']:.4f}">
+  <div class="thumb-wrap">
+    <label class="pick" title="Select">
+      <input type="checkbox" class="photo-select" data-sha1="{html_escape(sid)}" data-path="{path_esc}" />
+      <span class="pick-mark"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></span>
+    </label>
+    <a href="{detail_href}">{thumb_html}</a>
+    {video_badge}
+  </div>
+  <div class="meta">
+    <div class="meta-date">{html_escape(row['taken_at_str'])}</div>
+    {place_html}
+    <div class="meta-path" title="{path_esc}"><bdi>{path_esc}</bdi></div>
+    {score_html}
+  </div>
+</div>""")
 
     return f"<div class='grid'>{''.join(cards)}</div>"
 
@@ -1192,7 +2024,7 @@ def search_html(
     )
 
     if not rows:
-        return "<div class='small'>No results with current filters.</div>"
+        return "<div class='empty'>No results with current filters.</div>"
 
     total_rows = len(rows)
     row_map = {r["sha1"]: r for r in rows}
@@ -1221,6 +2053,9 @@ def search_html(
             key=lambda r: ((r["taken_at"] is None), -(r["taken_at"] or 0), r["path"] or ""),
         )
         ordered_ids = [r["sha1"] for r in ordered_rows]
+
+    # Whole result (all pages) for the slideshow and the viewer's ▶ button.
+    full_ctx = store_search_context(ordered_ids)
 
     total_pages = max(1, (len(ordered_ids) + k - 1) // k)
     page = min(max(page, 1), total_pages)
@@ -1278,26 +2113,52 @@ def search_html(
         out_dists.append(dist_map.get(sid))
         out_metas.append(meta)
 
-    cards_html = render_cards(out_ids, out_dists, out_metas, return_query=return_query)
+    cards_html = render_cards(out_ids, out_dists, out_metas, return_query=return_query, full_ctx=full_ctx)
 
     start_label = start_idx + 1 if total_rows else 0
     end_label = min(end_idx, total_rows)
-    pager_parts = [
-        f"<div class='small' style='margin:8px 0 12px 0;'>Risultati: {start_label}-{end_label} di {total_rows} • pagina {page}/{total_pages}</div>"
-    ]
-    if total_pages > 1:
-        prev_disabled = "disabled" if page <= 1 else ""
-        next_disabled = "disabled" if page >= total_pages else ""
-        prev_page = max(1, page - 1)
-        next_page = min(total_pages, page + 1)
-        pager_parts.append(
-            "<div class='row' style='margin: 0 0 12px 0;'>"
-            f"<button type='button' {prev_disabled} hx-get='/api/search_html?page={prev_page}' hx-include='#filters' hx-target='#results' style='padding: 8px 12px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer;'>← Precedenti</button>"
-            f"<button type='button' {next_disabled} hx-get='/api/search_html?page={next_page}' hx-include='#filters' hx-target='#results' style='padding: 8px 12px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer;'>Successivi →</button>"
-            "</div>"
+    def pager(swap: str = "innerHTML") -> str:
+        if total_pages <= 1:
+            return ""
+        common = f"hx-include='#filters' hx-target='#results' hx-swap='{swap}' hx-indicator='#search-loader'"
+
+        def btn(label: str, target: int, enabled: bool, title: str, extra: str = "") -> str:
+            dis = "" if enabled else "disabled"
+            return (
+                f"<button type='button' class='btn {extra}' title='{title}' {dis} "
+                f"hx-get='/api/search_html?page={target}' {common}>{label}</button>"
+            )
+
+        at_start, at_end = page <= 1, page >= total_pages
+        return (
+            "<div class='pager'>"
+            + btn("«", 1, not at_start, "First page", "btn-icon")
+            + btn("−10", max(1, page - 10), not at_start, "Back 10 pages", "btn-icon")
+            + btn("‹ Previous", page - 1, not at_start, "Previous page")
+            + f"<span class='pager-pos'>{page} / {total_pages}</span>"
+            + btn("Next ›", page + 1, not at_end, "Next page")
+            + btn("+10", min(total_pages, page + 10), not at_end, "Forward 10 pages", "btn-icon")
+            + btn("»", total_pages, not at_end, "Last page", "btn-icon")
+            + "</div>"
         )
 
-    return "".join(pager_parts) + cards_html
+    info_html = (
+        f"<span class='results-count'><b>{start_label}–{end_label}</b> of <b>{total_rows}</b>"
+        f" · page {page}/{total_pages}</span>"
+    )
+    slideshow_btn = (
+        f"<span class='results-actions'><button type='button' class='btn btn-primary slideshow-btn' "
+        f"data-ctx='{html_escape(full_ctx)}' data-back='/?ret={html_escape(quote_plus(return_query))}' "
+        f"title='Slideshow of all {total_rows} results'>▶ Slideshow</button></span>"
+    )
+    head_html = f"<div class='results-head' data-page='{page}'>{info_html}{pager()}{slideshow_btn}</div>"
+    # Bottom bar: after loading the new page, scroll back to the top of the results.
+    bottom_html = (
+        f"<div class='results-head results-foot'>{info_html}"
+        f"{pager('innerHTML show:#results:top')}<span></span></div>"
+    )
+
+    return head_html + cards_html + bottom_html
 
 
 @app.post("/api/delete_images")
@@ -1312,6 +2173,14 @@ def api_delete_images(payload: Dict[str, Any] = Body(...)):
 
     result = delete_images_everywhere(cleaned)
     return result
+
+
+@app.post("/api/copy_selected")
+def api_copy_selected(payload: Dict[str, Any] = Body(...)):
+    ids = payload.get("ids") if isinstance(payload, dict) else None
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(400, "payload must contain a non-empty 'ids' list")
+    return copy_images_to_selected_dir([str(x) for x in ids])
 
 
 @app.get("/photo/{sha1}", response_class=HTMLResponse)
@@ -1394,7 +2263,8 @@ def photo_detail(
             sep = "&" if "?" in original_href else "?"
             original_href = f"{original_href}{sep}ret={quote_plus(ret)}"
 
-        home_href = f"/?ret={quote_plus(ret)}" if ret else "/"
+        # focus=<sha1> lets the home page scroll back to (and highlight) this photo
+        home_href = f"/?ret={quote_plus(ret)}&focus={html_escape(sha1)}" if ret else "/"
 
         def nav_href(target_sha1: Optional[str], target_pos: int) -> Optional[str]:
             if not target_sha1:
@@ -1408,6 +2278,12 @@ def photo_detail(
             return href
 
         nav_pos = current_pos if current_pos >= 0 else pos
+        detail_self_href = nav_href(sha1, current_pos) or f"/photo/{html_escape(sha1)}"
+        slideshow_params = {"start": sha1, "back": detail_self_href}
+        full_ctx = full_context_token(ctx) if ctx_ids else ""
+        if full_ctx:
+            slideshow_params = {"ctx": full_ctx, **slideshow_params}
+        slideshow_href = html_escape("/slideshow?" + urlencode(slideshow_params))
         prev_href = nav_href(prev_sha1, (nav_pos - 1) if nav_pos > 0 else -1)
         next_href = nav_href(next_sha1, (nav_pos + 1) if nav_pos >= 0 else -1)
         first_href = nav_href(first_sha1, 0)
@@ -1468,6 +2344,7 @@ def photo_detail(
         {next_btn}
         {last_btn}
         <a class="btn" href="{original_href}" target="_self">Open original file</a>
+        <a class="btn" href="{slideshow_href}" title="Slideshow from this photo">▶ Slideshow</a>
     </div>
 
     {media_html}
@@ -1577,11 +2454,14 @@ def photo_detail(
 
 @app.get("/viewer/{sha1}", response_class=HTMLResponse)
 def photo_viewer(
+        request: Request,
         sha1: str,
         ctx: str = Query(default="", min_length=0),
         pos: int = Query(default=-1),
     ret: str = Query(default="", min_length=0),
+    tv: str = Query(default="", min_length=0),
 ):
+        is_tv, tv_cookie = tv_mode_for(request, tv)
         detail = get_photo_detail(sha1)
         if not detail:
                 raise HTTPException(404, "photo not found")
@@ -1643,15 +2523,33 @@ def photo_viewer(
         if ret:
             back_href += f"&ret={quote_plus(ret)}" if "?" in back_href else f"?ret={quote_plus(ret)}"
 
-        home_href = f"/?ret={quote_plus(ret)}" if ret else "/"
+        # focus=<sha1> lets the home page scroll back to (and highlight) this photo
+        home_href = f"/?ret={quote_plus(ret)}&focus={html_escape(sha1)}" if ret else "/"
+
+        # Slideshow from this photo over the whole search (or the whole archive).
+        self_href = viewer_href(sha1, current_pos) or f"/viewer/{html_escape(sha1)}"
+        slideshow_params = {"start": sha1, "back": self_href}
+        full_ctx = full_context_token(ctx) if ctx_ids else ""
+        if full_ctx:
+            slideshow_params = {"ctx": full_ctx, **slideshow_params}
+        slideshow_href = html_escape("/slideshow?" + urlencode(slideshow_params))
 
         media_html = (
             f"<video id='viewer-media' class='viewer-media' src='/img/{html_escape(sha1)}' controls playsinline autoplay preload='metadata'></video>"
             if is_video
-            else f"<img id='viewer-media' class='viewer-media' src='/img/{html_escape(sha1)}' alt='photo' />"
+            else f"<img id='viewer-media' class='viewer-media' src='{html_escape(display_src(sha1))}' alt='photo' />"
+        )
+        # Neighbouring photos the browser fetches in advance (no wait on ← / →).
+        neighbour_video = fetch_mimes([x for x in (next_sha1, prev_sha1) if x])
+        preload_srcs = " ".join(
+            display_src(x) for x in (next_sha1, prev_sha1) if x and not neighbour_video.get(x, False)
+        )
+        media_html += (
+            f"<span id='viewer-preload' hidden data-srcs='{html_escape(preload_srcs)}'"
+            f" data-slideshow='{slideshow_href}' data-original='/img/{html_escape(sha1)}'></span>"
         )
 
-        return f"""<!doctype html>
+        return html_page(f"""<!doctype html>
 <html lang="it-IT">
 <head>
     <meta charset="utf-8" />
@@ -1667,16 +2565,23 @@ def photo_viewer(
         .side {{ position: fixed; top: 0; bottom: 0; width: 22%; z-index: 5; }}
         .side.left {{ left: 0; }}
         .side.right {{ right: 0; }}
+        .top {{ transition: opacity .4s; }}
+        body.idle {{ cursor: none; }}
+        body.idle .top {{ opacity: 0; pointer-events: none; }}
+        .btn:focus-visible {{ outline: 3px solid #fff; outline-offset: 2px; }}
+        body.tv .btn {{ font-size: 22px; padding: 12px 20px; }}
     </style>
 </head>
-<body>
+<body class="{'tv' if is_tv else ''}">
     <div class="top">
         <div style="display:flex; gap:8px;">
-            <a id="home-btn" class="btn" href="{home_href}">⌂ Home</a>
+            <a id="home-btn" class="btn" href="{home_href}" title="Back to the grid (Back / Esc)">⌂ Home</a>
             <a id="back-btn" class="btn" href="{back_href}">← Dettaglio</a>
         </div>
         <div style="display:flex; gap:8px;">
-            <button id="fullscreen-btn" class="btn" type="button">⛶</button>
+            <a id="slideshow-btn" class="btn" href="{slideshow_href}" title="Slideshow from this photo (OK / Enter)">▶ Slideshow</a>
+            <a id="original-btn" class="btn" href="/img/{html_escape(sha1)}" target="_blank" rel="noopener" title="Original file at full resolution">Original</a>
+            <button id="fullscreen-btn" class="btn" type="button" title="Fullscreen (F / ▲)">⛶</button>
             <a id="nav-first" class="btn {'disabled' if not first_href else ''}" href="{first_href or '#'}">⏮</a>
             <a id="nav-prev" class="btn {'disabled' if not prev_href else ''}" href="{prev_href or '#'}">←</a>
             <a id="nav-next" class="btn {'disabled' if not next_href else ''}" href="{next_href or '#'}">→</a>
@@ -1754,6 +2659,7 @@ def photo_viewer(
                     }}
 
                     wrap.innerHTML = newWrap.innerHTML;
+                    syncFromPreloadInfo();
 
                     prevHref = extractHref(doc, "nav-prev");
                     nextHref = extractHref(doc, "nav-next");
@@ -1808,13 +2714,71 @@ def photo_viewer(
                 }}
             }}
 
+            function goHome() {{
+                const el = document.getElementById("home-btn");
+                window.location.href = (el && el.getAttribute("href")) || "/";
+            }}
+            function goSlideshow() {{
+                const el = document.getElementById("slideshow-btn");
+                const href = el && el.getAttribute("href");
+                if (href) window.location.href = href;
+            }}
+
             document.addEventListener("keydown", (ev) => {{
-                if (ev.key === "ArrowLeft") goPrev();
-                if (ev.key === "ArrowRight") goNext();
-                if (ev.key === "Home") goFirst();
-                if (ev.key === "End") goLast();
-                if (ev.key.toLowerCase() === "f") toggleFullscreen();
+                const k = ev.key || "";
+                const onControl = document.activeElement && document.activeElement !== document.body
+                    && document.activeElement.closest && document.activeElement.closest("a, button, video");
+                if (k === "ArrowLeft") goPrev();
+                else if (k === "ArrowRight") goNext();
+                else if (k === "Home") goFirst();
+                else if (k === "End") goLast();
+                else if (k.toLowerCase() === "f") toggleFullscreen();
+                else if (k === "ArrowUp" && !onControl) {{ ev.preventDefault(); toggleFullscreen(); }}
+                // OK on the remote / Enter: start the slideshow (unless a button has focus).
+                else if (k === "Enter" && !onControl) {{ ev.preventDefault(); goSlideshow(); }}
+                // Back on LG webOS remotes is keyCode 461.
+                else if (ev.keyCode === 461 || k === "GoBack" || k === "BrowserBack" || k === "Escape") {{
+                    ev.preventDefault();
+                    goHome();
+                }}
             }});
+
+            // Hide controls and cursor after a few seconds without input
+            // (always on TV, in fullscreen elsewhere).
+            let idleTimer = null;
+            const isTv = document.body.classList.contains("tv");
+            function wake() {{
+                document.body.classList.remove("idle");
+                clearTimeout(idleTimer);
+                idleTimer = setTimeout(() => {{
+                    if (isTv || document.fullscreenElement || document.webkitFullscreenElement) {{
+                        document.body.classList.add("idle");
+                    }}
+                }}, 3000);
+            }}
+            ["mousemove", "pointerdown", "keydown", "touchstart"].forEach((t) => document.addEventListener(t, wake, {{ passive: true }}));
+            document.addEventListener("fullscreenchange", wake);
+            wake();
+
+            // Fetch the neighbouring photos in advance; keep the ▶ / Original links in sync.
+            const preloaded = [];
+            function syncFromPreloadInfo() {{
+                const info = document.getElementById("viewer-preload");
+                if (!info) return;
+                const slideshow = info.getAttribute("data-slideshow");
+                const original = info.getAttribute("data-original");
+                const sBtn = document.getElementById("slideshow-btn");
+                const oBtn = document.getElementById("original-btn");
+                if (sBtn && slideshow) sBtn.setAttribute("href", slideshow);
+                if (oBtn && original) oBtn.setAttribute("href", original);
+                (info.getAttribute("data-srcs") || "").split(" ").filter(Boolean).forEach((src) => {{
+                    const im = new Image();
+                    im.src = src;
+                    preloaded.push(im);
+                    if (preloaded.length > 6) preloaded.shift();
+                }});
+            }}
+            syncFromPreloadInfo();
 
             const wrap = document.getElementById("viewer-wrap");
             if (!wrap) return;
@@ -1886,7 +2850,496 @@ def photo_viewer(
     </script>
 </body>
 </html>
+""", tv_cookie)
+
+
+@app.post("/api/slideshow_context")
+def api_slideshow_context(payload: Dict[str, Any] = Body(...)):
+    """Store an explicit list of ids (e.g. the selected photos) for a slideshow."""
+    ids = payload.get("ids") if isinstance(payload, dict) else None
+    if not isinstance(ids, list):
+        raise HTTPException(400, "payload must contain 'ids' list")
+    cleaned = [str(x).strip().lower() for x in ids if re.fullmatch(r"[0-9a-fA-F]{40}", str(x).strip())]
+    if not cleaned:
+        raise HTTPException(400, "no valid ids provided")
+    return {"ctx": store_search_context(cleaned)}
+
+
+SLIDESHOW_CSS = """
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; color: #fff;
+      font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .layer { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      opacity: 0; transition: opacity .9s ease; }
+    .layer.on { opacity: 1; }
+    .media { width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
+    #stage { position: fixed; inset: 0; z-index: 5; }
+    .bar { position: fixed; top: 0; left: 0; right: 0; z-index: 10; display: flex; align-items: center;
+      justify-content: space-between; gap: 10px; padding: 14px 16px 30px;
+      background: linear-gradient(rgba(0,0,0,.6), transparent); transition: opacity .4s; }
+    .bar .group { display: flex; gap: 8px; align-items: center; }
+    .btn { font: inherit; font-size: 15px; color: #fff; background: rgba(0,0,0,.45); cursor: pointer;
+      border: 1px solid rgba(255,255,255,.35); border-radius: 999px; padding: 8px 14px; min-width: 42px; }
+    .btn:hover, .btn:focus-visible { background: rgba(255,255,255,.18); outline: none; border-color: #fff; }
+    .pill { font-size: 14px; opacity: .9; font-variant-numeric: tabular-nums; padding: 0 6px; }
+    .info { position: fixed; left: 28px; bottom: 24px; z-index: 6; max-width: 70vw; pointer-events: none;
+      font-size: 18px; line-height: 1.35; text-shadow: 0 1px 4px rgba(0,0,0,.9), 0 0 18px rgba(0,0,0,.6);
+      transition: opacity .4s; }
+    .info .date { font-weight: 700; }
+    .info .place { opacity: .9; }
+    .info.hidden { opacity: 0; }
+    .flash { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 20;
+      background: rgba(0,0,0,.6); border-radius: 18px; padding: 16px 26px; font-size: 22px;
+      opacity: 0; transition: opacity .25s; pointer-events: none; white-space: nowrap; }
+    .flash.show { opacity: 1; }
+    .hint { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 15;
+      background: rgba(0,0,0,.65); border-radius: 14px; padding: 10px 18px; font-size: 14px; opacity: .95;
+      transition: opacity .6s; pointer-events: none; text-align: center; max-width: 92vw; }
+    .hint.gone { opacity: 0; }
+    .message { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; z-index: 30; }
+    .message a { color: #b9b0ff; }
+    body.idle { cursor: none; }
+    body.idle .bar { opacity: 0; pointer-events: none; }
+    body.tv .btn { font-size: 22px; padding: 12px 20px; min-width: 60px; }
+    body.tv .pill { font-size: 20px; }
+    body.tv .info { font-size: 26px; left: 48px; bottom: 40px; }
+    body.tv .hint { font-size: 20px; }
+    body.tv .flash { font-size: 30px; }
 """
+
+
+SLIDESHOW_JS = r"""
+(function () {
+  const CFG = JSON.parse(document.getElementById("slideshow-config").textContent);
+  const PREF_KEY = "photoai.slideshow";
+  const STEPS = [3, 5, 8, 10, 15, 20, 30, 45, 60];
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+
+  let prefs = {};
+  try { prefs = JSON.parse(localStorage.getItem(PREF_KEY) || "{}") || {}; } catch (e) { prefs = {}; }
+  const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) {} };
+  const pick = (urlVal, prefVal, dflt) => (urlVal !== "" && urlVal != null) ? urlVal : (prefVal != null ? prefVal : dflt);
+
+  let interval = parseInt(pick(CFG.interval, prefs.interval, 8), 10);
+  if (!(interval >= 2 && interval <= 600)) interval = 8;
+  const orderMode = String(pick(CFG.order, prefs.order, "original"));
+  const videoMode = String(pick(CFG.videos, prefs.videos, "skip"));
+  let showInfo = String(pick(CFG.info, prefs.info, "1")) !== "0";
+
+  // Resolution: TV → configured max; otherwise the smallest bucket covering the screen.
+  let maxSide = parseInt(CFG.max || 0, 10);
+  if (!(maxSide > 0)) {
+    if (CFG.tv) maxSide = CFG.displayMax;
+    else {
+      const need = Math.max(screen.width || 1920, screen.height || 1080) * (window.devicePixelRatio || 1);
+      const buckets = [1280, 1920, 2560, 3840, CFG.displayMax].filter((b) => b <= CFG.displayMax).sort((a, b) => a - b);
+      maxSide = buckets.find((b) => b >= need) || CFG.displayMax;
+    }
+  }
+
+  let items = CFG.items || [];
+  if (videoMode !== "play") items = items.filter((it) => !it[1]);
+
+  const order = items.map((_, i) => i);
+  let startIdx = CFG.start ? items.findIndex((it) => it[0] === CFG.start) : -1;
+  if (orderMode === "shuffle") {
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    if (startIdx >= 0) {
+      order.splice(order.indexOf(startIdx), 1);
+      order.unshift(startIdx);
+    }
+    startIdx = 0;
+  }
+  let pos = Math.max(0, startIdx);
+
+  const layers = [$("layer-a"), $("layer-b")];
+  let front = 0, token = 0, failures = 0, timer = null;
+  let playing = true, userActivated = false, fsAsked = false;
+  const cache = new Map();
+
+  function message(html) {
+    const m = $("message");
+    m.innerHTML = html;
+    m.hidden = false;
+  }
+  if (CFG.error) { message(CFG.error); return; }
+  if (!order.length) {
+    message(`<div><p>Nothing to show${videoMode !== "play" && (CFG.items || []).length ? " (only videos, and videos are skipped)" : ""}.</p><p><a href="${esc(CFG.back)}">Back</a></p></div>`);
+    return;
+  }
+
+  const imgSrc = (sha1) => `/img/${sha1}?max=${maxSide}`;
+  function loadImage(sha1) {
+    if (cache.has(sha1)) return cache.get(sha1);
+    const p = new Promise((resolve, reject) => {
+      const im = new Image();
+      im.decoding = "async";
+      im.onload = () => {
+        const d = im.decode ? im.decode().catch(() => {}) : Promise.resolve();
+        d.then(() => resolve(im));
+      };
+      im.onerror = () => reject(new Error("load failed"));
+      im.src = imgSrc(sha1);
+    });
+    cache.set(sha1, p);
+    p.catch(() => cache.delete(sha1));
+    while (cache.size > 8) cache.delete(cache.keys().next().value);
+    return p;
+  }
+  const itemAt = (p) => items[order[((p % order.length) + order.length) % order.length]];
+  function preloadAround() {
+    [1, 2, -1].forEach((d) => {
+      const it = itemAt(pos + d);
+      if (it && !it[1]) loadImage(it[0]).catch(() => {});
+    });
+  }
+
+  function flash(text) {
+    const f = $("flash");
+    f.textContent = text;
+    f.classList.add("show");
+    clearTimeout(flash.t);
+    flash.t = setTimeout(() => f.classList.remove("show"), 1100);
+  }
+
+  function updateInfo(it) {
+    $("info-date").textContent = it[2] || "";
+    $("info-place").textContent = it[3] || "";
+    $("info").classList.toggle("hidden", !showInfo || (!it[2] && !it[3]));
+    $("counter").textContent = `${pos + 1} / ${order.length}`;
+  }
+  function updateButtons() {
+    $("play-btn").textContent = playing ? "⏸" : "▶";
+    $("interval-label").textContent = `${interval} s`;
+  }
+
+  function currentVideo() {
+    const v = layers[front].querySelector("video");
+    return v instanceof HTMLVideoElement ? v : null;
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    if (!playing || order.length < 2 || currentVideo()) return;
+    timer = setTimeout(() => go(1), interval * 1000);
+  }
+
+  function startVideo(v, my) {
+    v.addEventListener("ended", () => { if (my === token && playing) go(1); });
+    v.addEventListener("error", () => { if (my === token) go(1); });
+    if (!playing) return;
+    v.muted = !userActivated;
+    v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+  }
+
+  async function show(newPos, dir) {
+    const my = ++token;
+    clearTimeout(timer);
+    pos = ((newPos % order.length) + order.length) % order.length;
+    const it = itemAt(pos);
+    let el;
+    if (it[1]) {
+      el = document.createElement("video");
+      el.src = `/img/${it[0]}`;
+      el.playsInline = true;
+      el.preload = "auto";
+    } else {
+      try {
+        el = await loadImage(it[0]);
+        cache.delete(it[0]);  // this element goes into the page: don't hand it out again
+      } catch (e) {
+        if (my !== token) return;
+        if (++failures >= order.length) { message("<p>No photo could be loaded.</p>"); return; }
+        show(pos + (dir || 1), dir);
+        return;
+      }
+      if (my !== token) return;
+    }
+    failures = 0;
+    el.className = "media";
+    el.alt = "";
+    const old = layers[front];
+    const next = layers[1 - front];
+    next.replaceChildren(el);
+    next.classList.add("on");
+    old.classList.remove("on");
+    front = 1 - front;
+    setTimeout(() => {
+      if (old.classList.contains("on")) return;
+      old.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.load(); });
+      old.replaceChildren();
+    }, 1000);
+    updateInfo(it);
+    if (it[1]) startVideo(el, my); else schedule();
+    preloadAround();
+  }
+
+  const go = (d) => show(pos + d, d);
+
+  function setPlaying(v) {
+    playing = v;
+    const vid = currentVideo();
+    if (playing) {
+      if (vid) {
+        if (vid.ended) go(1);
+        else vid.play().catch(() => { vid.muted = true; vid.play().catch(() => {}); });
+      } else schedule();
+    } else {
+      clearTimeout(timer);
+      if (vid) vid.pause();
+    }
+    updateButtons();
+    flash(playing ? "▶" : "⏸ Paused");
+  }
+
+  function changeInterval(delta) {
+    let idx = STEPS.findIndex((s) => s >= interval);
+    if (idx < 0) idx = STEPS.length - 1;
+    if (delta > 0) idx = STEPS[idx] > interval ? idx : Math.min(idx + 1, STEPS.length - 1);
+    else idx = Math.max(idx - 1, 0);
+    interval = STEPS[idx];
+    prefs.interval = interval;
+    savePrefs();
+    updateButtons();
+    flash(`⏱ ${interval} s`);
+    schedule();
+  }
+
+  function toggleInfo() {
+    showInfo = !showInfo;
+    prefs.info = showInfo ? "1" : "0";
+    savePrefs();
+    updateInfo(itemAt(pos));
+    flash(showInfo ? "Info on" : "Info off");
+  }
+
+  const isFullscreen = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+  const canFullscreen = () => !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+  async function toggleFullscreen() {
+    try {
+      if (isFullscreen()) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } else {
+        const el = document.documentElement;
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+      }
+    } catch (e) { /* the browser may refuse */ }
+  }
+
+  // OK / Enter / click in the middle: the first time it enters fullscreen
+  // (browsers only allow it after a key press or click), then play/pause.
+  function okPressed() {
+    if (!fsAsked && !isFullscreen() && canFullscreen()) {
+      fsAsked = true;
+      toggleFullscreen();
+      return;
+    }
+    setPlaying(!playing);
+  }
+
+  function exit() {
+    let url = CFG.back || "/";
+    const it = itemAt(pos);
+    if (it && (url === "/" || url.startsWith("/?"))) url += (url.includes("?") ? "&" : "?") + "focus=" + it[0];
+    window.location.href = url;
+  }
+
+  // Toolbar and cursor hide after a few seconds without input.
+  let idleTimer = null;
+  function wake() {
+    document.body.classList.remove("idle");
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
+  }
+
+  function activate() {
+    if (userActivated) return;
+    userActivated = true;
+    const v = currentVideo();
+    if (v && v.muted) v.muted = false;
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    const k = ev.key, c = ev.keyCode;
+    activate();
+    wake();
+    let handled = true;
+    if (k === "ArrowRight" || k === "MediaTrackNext" || c === 417) go(1);
+    else if (k === "ArrowLeft" || k === "MediaTrackPrevious" || c === 412) go(-1);
+    else if (k === "Enter" || k === " " || k === "MediaPlayPause") okPressed();
+    else if (k === "MediaPlay" || c === 415) setPlaying(true);
+    else if (k === "MediaPause" || c === 19) setPlaying(false);
+    else if (k === "ArrowUp") changeInterval(1);
+    else if (k === "ArrowDown") changeInterval(-1);
+    else if (k === "Escape" || k === "Backspace" || k === "GoBack" || k === "BrowserBack" || c === 461) exit();
+    else if (k === "i" || k === "I" || c === 405) toggleInfo();
+    else if (k === "f" || k === "F") toggleFullscreen();
+    else handled = false;
+    if (handled) ev.preventDefault();
+  });
+
+  ["mousemove", "pointerdown", "touchstart"].forEach((t) => document.addEventListener(t, wake, { passive: true }));
+  document.addEventListener("pointerdown", activate, { passive: true });
+
+  // Stage clicks: left quarter = previous, right quarter = next, middle = OK.
+  let touchX = null, touchY = null, swallowClick = 0;
+  const stage = $("stage");
+  stage.addEventListener("click", (ev) => {
+    if (Date.now() < swallowClick) return;
+    const x = ev.clientX / window.innerWidth;
+    if (x < 0.25) go(-1);
+    else if (x > 0.75) go(1);
+    else okPressed();
+  });
+  stage.addEventListener("touchstart", (ev) => {
+    const t = ev.changedTouches && ev.changedTouches[0];
+    if (t) { touchX = t.clientX; touchY = t.clientY; }
+  }, { passive: true });
+  stage.addEventListener("touchend", (ev) => {
+    const t = ev.changedTouches && ev.changedTouches[0];
+    if (!t || touchX == null) return;
+    const dx = t.clientX - touchX, dy = t.clientY - touchY;
+    touchX = null;
+    if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy)) return;
+    swallowClick = Date.now() + 400;
+    go(dx < 0 ? 1 : -1);
+  }, { passive: true });
+
+  const bind = (id, fn) => {
+    const b = $(id);
+    b.addEventListener("click", (ev) => { ev.stopPropagation(); fn(); b.blur(); });
+  };
+  bind("exit-btn", exit);
+  bind("prev-btn", () => go(-1));
+  bind("play-btn", () => setPlaying(!playing));
+  bind("next-btn", () => go(1));
+  bind("slower-btn", () => changeInterval(1));
+  bind("faster-btn", () => changeInterval(-1));
+  bind("info-btn", toggleInfo);
+  bind("fs-btn", toggleFullscreen);
+
+  // Keep the screen on where the browser allows it (needs HTTPS or localhost).
+  let wakeLock = null;
+  async function keepAwake() {
+    try {
+      if ("wakeLock" in navigator && document.visibilityState === "visible") {
+        wakeLock = await navigator.wakeLock.request("screen");
+      }
+    } catch (e) { wakeLock = null; }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") keepAwake();
+    else if (playing) clearTimeout(timer);
+    if (document.visibilityState === "visible" && playing) schedule();
+  });
+  keepAwake();
+
+  setTimeout(() => $("hint").classList.add("gone"), 7000);
+  updateButtons();
+  wake();
+  show(pos, 1);
+})();
+"""
+
+
+@app.get("/slideshow", response_class=HTMLResponse)
+def slideshow(
+    request: Request,
+    ctx: str = Query(default="", min_length=0),
+    start: str = Query(default="", min_length=0),
+    interval: str = Query(default="", pattern=r"^(\d{1,3})?$"),
+    order: str = Query(default="", pattern="^(|original|shuffle)$"),
+    videos: str = Query(default="", pattern="^(|skip|play)$"),
+    info: str = Query(default="", pattern="^(|0|1)$"),
+    back: str = Query(default="/", min_length=0),
+    max_side: int = Query(default=0, ge=0, le=8192, alias="max"),
+    tv: str = Query(default="", min_length=0),
+):
+    is_tv, cookie = tv_mode_for(request, tv)
+    back_href = safe_local_href(back)
+    error = ""
+    items: List[List[Any]] = []
+    if ctx.strip():
+        ids = load_search_context(ctx)
+        if ids is None:
+            error = (
+                f"<div><p>This slideshow has expired (searches are kept for "
+                f"{SEARCH_CONTEXT_TTL_SEC // 60} minutes).</p>"
+                f'<p><a href="{html_escape(back_href)}">Back</a> and start it again.</p></div>'
+            )
+        else:
+            items = fetch_slideshow_items(ids)
+    else:
+        items = fetch_slideshow_items(all_ids_in_date_order())
+
+    cfg = {
+        "items": items,
+        "start": start.strip().lower(),
+        "interval": interval,
+        "order": order,
+        "videos": videos,
+        "info": info,
+        "back": back_href,
+        "max": max_side,
+        "displayMax": DISPLAY_MAX,
+        "tv": is_tv,
+        "error": error,
+    }
+    cfg_json = json.dumps(cfg, ensure_ascii=False).replace("</", "<\\/")
+    if is_tv:
+        hint = "OK: fullscreen, then pause · ◀ ▶ photos · ▲ ▼ interval · Back: exit"
+    else:
+        hint = "Enter/click: fullscreen, then pause · ← → photos · ↑ ↓ interval · I: info · Esc: exit"
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Slideshow · Photo AI</title>
+  <style>{SLIDESHOW_CSS}</style>
+</head>
+<body class="{'tv' if is_tv else ''}">
+  <div class="layer" id="layer-a"></div>
+  <div class="layer" id="layer-b"></div>
+  <div id="stage"></div>
+
+  <div class="bar">
+    <div class="group">
+      <button id="exit-btn" class="btn" type="button" title="Exit (Back / Esc)">✕ Exit</button>
+      <span id="counter" class="pill"></span>
+    </div>
+    <div class="group">
+      <button id="prev-btn" class="btn" type="button" title="Previous (←)">‹</button>
+      <button id="play-btn" class="btn" type="button" title="Play / pause (OK / Enter)">⏸</button>
+      <button id="next-btn" class="btn" type="button" title="Next (→)">›</button>
+    </div>
+    <div class="group">
+      <button id="faster-btn" class="btn" type="button" title="Shorter interval (↓)">−</button>
+      <span id="interval-label" class="pill"></span>
+      <button id="slower-btn" class="btn" type="button" title="Longer interval (↑)">+</button>
+      <button id="info-btn" class="btn" type="button" title="Date and place (I)">ℹ</button>
+      <button id="fs-btn" class="btn" type="button" title="Fullscreen (F)">⛶</button>
+    </div>
+  </div>
+
+  <div class="info" id="info"><div class="date" id="info-date"></div><div class="place" id="info-place"></div></div>
+  <div class="flash" id="flash"></div>
+  <div class="hint" id="hint">{html_escape(hint)}</div>
+  <div class="message" id="message" hidden></div>
+
+  <script type="application/json" id="slideshow-config">{cfg_json}</script>
+  <script>{SLIDESHOW_JS}</script>
+</body>
+</html>
+"""
+    return html_page(page, cookie)
 
 
 @app.post("/api/search_by_image_html", response_class=HTMLResponse)
@@ -1925,7 +3378,12 @@ def thumb(sha1: str):
 
 
 @app.get("/img/{sha1}")
-def img(sha1: str):
+def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max")):
+    """
+    Original media file. With ?max=N (photos only) serve a cached JPEG whose
+    longest side is at most N px (viewer/slideshow); the original is served when
+    it is already smaller than that.
+    """
     p = None
     db_mime: Optional[str] = None
     if SQLITE_DB_PATH.exists():
@@ -1952,6 +3410,15 @@ def img(sha1: str):
     if RESTRICT_TO_PHOTOS_DIR and not within_photos_dir(p):
         raise HTTPException(403, "file outside PHOTOS_DIR")
 
+    # Content is addressed by sha1, so browsers/TVs may cache it for good.
+    cache_headers = {"Cache-Control": "private, max-age=31536000, immutable"}
+
+    if max_side > 0 and not is_video_media(p, db_mime):
+        max_side = min(max(max_side, 320), 8192)
+        resized = ensure_display_image(sha1, p, max_side)
+        if resized is not None:
+            return FileResponse(str(resized), media_type="image/jpeg", headers=cache_headers)
+
     suffix = p.suffix.lower()
     if suffix in {".heic", ".heif"}:
         try:
@@ -1960,12 +3427,12 @@ def img(sha1: str):
             im = load_and_orient_image(p).convert("RGB")
             buf = BytesIO()
             im.save(buf, format="JPEG", quality=90)
-            return Response(content=buf.getvalue(), media_type="image/jpeg")
+            return Response(content=buf.getvalue(), media_type="image/jpeg", headers=cache_headers)
         except Exception as e:
             raise HTTPException(500, f"cannot convert HEIC/HEIF: {e}")
 
     # This serves the original media file. Keep the server bound to localhost.
     if db_mime:
-        return FileResponse(str(p), media_type=db_mime)
-    return FileResponse(str(p))
+        return FileResponse(str(p), media_type=db_mime, headers=cache_headers)
+    return FileResponse(str(p), headers=cache_headers)
 
