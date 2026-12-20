@@ -24,15 +24,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from fastapi import FastAPI, Query, UploadFile, File, HTTPException, Body, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
 
-import chromadb
-from chromadb.config import Settings
-
-import torch
-import open_clip
 from PIL import Image, ImageFile, ImageOps
 from dotenv import load_dotenv
 from lib.media_types import SUPPORTED_MIME_TYPES, is_video_mime
 from lib.mime_sqlite import detect_mime as detect_path_mime
+from lib.display_cache import apply_exif_orientation, display_cache_path, make_display_image
 
 try:
     from pillow_heif import register_heif_opener
@@ -42,6 +38,25 @@ except Exception:
     pass
 
 load_dotenv()
+
+
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+# Lite mode, for small machines: no AI models (torch, open_clip and chromadb are
+# never imported and need not be installed), no semantic or by-image search, no
+# thumbnail or display-copy generation: only what is already cached is served.
+LITE = env_flag("PHOTOAI_LITE")
+# Read-only mode: no deletion or copy of files, SQLite opened read-only.
+READ_ONLY = env_flag("PHOTOAI_READ_ONLY")
+
+if not LITE:
+    import chromadb
+    from chromadb.config import Settings
+
+    import torch
+    import open_clip
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -66,7 +81,7 @@ THUMB_DIR = Path(os.environ.get("PHOTOAI_THUMB_DIR", str(BASE / "cache" / "thumb
 PHOTOS_DIR = Path(os.environ.get("PHOTOAI_PHOTOS_DIR", str(BASE / "photos"))).expanduser().resolve()
 
 COLLECTION = os.environ.get("PHOTOAI_COLLECTION", "images_openclip_vitl14_336")
-DEVICE = os.environ.get("PHOTOAI_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = "cpu" if LITE else os.environ.get("PHOTOAI_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
 THUMB_SIZE = int(os.environ.get("PHOTOAI_THUMB_SIZE", "256"))
 DEFAULT_K = int(os.environ.get("PHOTOAI_DEFAULT_K", "60"))
 MAX_K = int(os.environ.get("PHOTOAI_MAX_K", "200"))
@@ -89,15 +104,20 @@ SELECTED_DIR = Path(
     os.environ.get("PHOTOAI_SELECTED_DIR", str(Path.home() / "Pictures" / "PhotoAISelectedImages"))
 ).expanduser().resolve()
 
-CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-THUMB_DIR.mkdir(parents=True, exist_ok=True)
-DISPLAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+# Lite and read-only modes create nothing: the data may be a read-only copy.
+if not LITE:
+    CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+    THUMB_DIR.mkdir(parents=True, exist_ok=True)
+    DISPLAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+if not LITE and not READ_ONLY:
+    PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 logger = logging.getLogger("photoai")
 logger.info(
-    "PHOTOAI config | CHROMA_DIR=%s THUMB_DIR=%s DISPLAY_CACHE_DIR=%s DISPLAY_MAX=%s PHOTOS_DIR=%s SQLITE_DB=%s COLLECTION=%s DEVICE=%s THUMB_SIZE=%s DEFAULT_K=%s MAX_K=%s MAX_CANDIDATES=%s RESTRICT_TO_PHOTOS_DIR=%s",
+    "PHOTOAI config | LITE=%s READ_ONLY=%s CHROMA_DIR=%s THUMB_DIR=%s DISPLAY_CACHE_DIR=%s DISPLAY_MAX=%s PHOTOS_DIR=%s SQLITE_DB=%s COLLECTION=%s DEVICE=%s THUMB_SIZE=%s DEFAULT_K=%s MAX_K=%s MAX_CANDIDATES=%s RESTRICT_TO_PHOTOS_DIR=%s",
+    LITE,
+    READ_ONLY,
     CHROMA_DIR,
     THUMB_DIR,
     DISPLAY_CACHE_DIR,
@@ -147,42 +167,21 @@ def load_openclip(device: str):
     return model, preprocess, tokenizer
 
 
-MODEL, PREPROCESS, TOKENIZER = load_openclip(DEVICE)
+if LITE:
+    MODEL = PREPROCESS = TOKENIZER = None
+else:
+    MODEL, PREPROCESS, TOKENIZER = load_openclip(DEVICE)
 
 
-@torch.inference_mode()
 def embed_text(model, tokenizer, device: str, text: str) -> List[float]:
-    tokens = tokenizer([text]).to(device)
-    feats = model.encode_text(tokens)
-    feats = torch.nn.functional.normalize(feats, dim=-1)
-    return feats.detach().cpu().float().tolist()[0]
+    with torch.inference_mode():
+        tokens = tokenizer([text]).to(device)
+        feats = model.encode_text(tokens)
+        feats = torch.nn.functional.normalize(feats, dim=-1)
+        return feats.detach().cpu().float().tolist()[0]
 
 
-def _apply_exif_orientation(img: Image.Image) -> Image.Image:
-    """
-    Apply EXIF orientation to an image.
-    Falls back gracefully if EXIF data is missing or corrupted.
-    """
-    try:
-        # Try ImageOps.exif_transpose first (PIL >= 6.0)
-        oriented = ImageOps.exif_transpose(img)
-        return oriented if oriented is not None else img
-    except Exception:
-        # If EXIF parsing fails, try manual approach
-        try:
-            exif_data = img._getexif() if hasattr(img, '_getexif') else None
-            if exif_data and 274 in exif_data:  # 274 = Orientation tag
-                orientation = exif_data[274]
-                rotations = {
-                    3: 180,
-                    6: 270,
-                    8: 90
-                }
-                if orientation in rotations:
-                    return img.rotate(rotations[orientation], expand=True)
-        except Exception:
-            pass
-        return img
+_apply_exif_orientation = apply_exif_orientation
 
 
 def load_and_orient_image(path: Path) -> Image.Image:
@@ -201,13 +200,13 @@ def orient_image(img: Image.Image) -> Image.Image:
     return _apply_exif_orientation(img)
 
 
-@torch.inference_mode()
 def embed_image(model, preprocess, device: str, image: Image.Image) -> List[float]:
-    im = image.convert("RGB")
-    x = preprocess(im).unsqueeze(0).to(device)
-    feats = model.encode_image(x)
-    feats = torch.nn.functional.normalize(feats, dim=-1)
-    return feats.detach().cpu().float().tolist()[0]
+    with torch.inference_mode():
+        im = image.convert("RGB")
+        x = preprocess(im).unsqueeze(0).to(device)
+        feats = model.encode_image(x)
+        feats = torch.nn.functional.normalize(feats, dim=-1)
+        return feats.detach().cpu().float().tolist()[0]
 
 
 def is_video_media(path: Path, mime: Optional[str] = None) -> bool:
@@ -219,6 +218,8 @@ def ensure_thumb(sha1: str, img_path: Path, size: int = THUMB_SIZE, mime: Option
     out = THUMB_DIR / f"{sha1}.jpg"
     if out.exists():
         return out
+    if LITE:
+        return None
     # Use ffmpeg for video files
     if is_video_media(img_path, mime):
         try:
@@ -264,27 +265,16 @@ def ensure_display_image(sha1: str, img_path: Path, max_side: int) -> Optional[P
     """
     Return a JPEG copy of the photo whose longest side is at most max_side,
     EXIF-oriented, cached on disk. Returns None if the original is already small
-    enough to be served as is (or cannot be decoded).
+    enough to be served as is (or cannot be decoded). In lite mode only an
+    existing copy is returned (see tools/precompute_display.py).
     """
-    out = DISPLAY_CACHE_DIR / str(max_side) / f"{sha1}.jpg"
+    out = display_cache_path(DISPLAY_CACHE_DIR, sha1, max_side)
     if out.exists():
         return out
+    if LITE:
+        return None
     try:
-        with Image.open(img_path) as im:
-            w, h = im.size
-            is_heif = (im.format or "").upper() in {"HEIF", "HEIC", "AVIF"}
-            if max(w, h) <= max_side and not is_heif:
-                return None
-            # JPEG: decode directly at a reduced scale (much faster on big files).
-            if (im.format or "").upper() == "JPEG":
-                im.draft("RGB", (max_side, max_side))
-            oriented = _apply_exif_orientation(im).convert("RGB")
-            oriented.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
-            oriented.save(tmp, "JPEG", quality=88, optimize=True, progressive=True)
-            os.replace(tmp, out)
-            return out
+        return out if make_display_image(img_path, out, max_side) else None
     except Exception as e:
         logger.warning("display image failed for %s: %s", sha1, e)
         return None
@@ -373,7 +363,10 @@ def pick_image_path(meta: Dict[str, Any]) -> Optional[Path]:
 
 
 def sqlite_connect() -> sqlite3.Connection:
-    con = sqlite3.connect(str(SQLITE_DB_PATH))
+    if READ_ONLY:
+        con = sqlite3.connect(f"{SQLITE_DB_PATH.as_uri()}?mode=ro", uri=True)
+    else:
+        con = sqlite3.connect(str(SQLITE_DB_PATH))
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON;")
     return con
@@ -404,12 +397,42 @@ def fetch_images_filtered(
     date_to: str,
     has_caption_en: bool,
     only_complete: bool,
+    text_query: str = "",
 ) -> List[sqlite3.Row]:
     if not SQLITE_DB_PATH.exists():
         return []
 
     where = []
     params: List[Any] = []
+
+    # Text search without a model (lite mode): every word must appear in the
+    # Italian caption (FTS, word prefix, accents ignored), the English caption
+    # or a tag.
+    terms = text_query_terms(text_query)
+    if terms:
+        con = sqlite_connect()
+        try:
+            has_fts = sqlite_table_exists(con, "captions_fts")
+        finally:
+            con.close()
+        for term in terms:
+            like = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            alternatives = [
+                "EXISTS (SELECT 1 FROM tags t WHERE t.sha1 = i.sha1 AND lower(t.tag) LIKE ? ESCAPE '\\')",
+                "EXISTS (SELECT 1 FROM captions c WHERE c.sha1 = i.sha1 "
+                "AND lower(ifnull(json_extract(c.params_json, '$.caption_en'), '')) LIKE ? ESCAPE '\\')",
+            ]
+            term_params: List[Any] = [f"{like}%", f"%{like}%"]
+            if has_fts:
+                alternatives.append("i.sha1 IN (SELECT sha1 FROM captions_fts WHERE captions_fts MATCH ?)")
+                term_params.append('"' + term.replace('"', '""') + '"*')
+            else:
+                alternatives.append(
+                    "EXISTS (SELECT 1 FROM captions c WHERE c.sha1 = i.sha1 AND lower(c.caption) LIKE ? ESCAPE '\\')"
+                )
+                term_params.append(f"%{like}%")
+            where.append("(" + " OR ".join(alternatives) + ")")
+            params.extend(term_params)
 
     if candidate_ids is not None:
         if not candidate_ids:
@@ -497,6 +520,11 @@ def fetch_images_filtered(
         return con.execute(sql, tuple(params)).fetchall()
     finally:
         con.close()
+
+
+def text_query_terms(text: str) -> List[str]:
+    """Lower-case words of a text query (at most 8, at least 2 characters each)."""
+    return [w for w in re.findall(r"\w+", (text or "").lower()) if len(w) >= 2][:8]
 
 
 def resolve_image_path_from_rel(rel_path: Optional[str]) -> Optional[Path]:
@@ -895,12 +923,15 @@ def delete_images_everywhere(ids: List[str]) -> Dict[str, Any]:
 
     deleted_chroma = 0
     chroma_error = None
-    try:
-        col = chroma_collection()
-        col.delete(ids=ordered_ids)
-        deleted_chroma = len(ordered_ids)
-    except Exception as e:
-        chroma_error = str(e)
+    if LITE:
+        chroma_error = "lite mode: Chroma not updated"
+    else:
+        try:
+            col = chroma_collection()
+            col.delete(ids=ordered_ids)
+            deleted_chroma = len(ordered_ids)
+        except Exception as e:
+            chroma_error = str(e)
 
     purge_context_ids(ordered_ids)
 
@@ -1040,6 +1071,15 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
         f"<option value=\"{html_escape(m)}\">{html_escape(m)}</option>"
         for m in mime_options
     )
+    if LITE:
+        q_placeholder = "Search captions and tags: 'mare', 'cane', 'beach'…"
+        semantic_option_html = ""
+        mode_chip_html = f'<span class="chip" title="No AI models{", read-only" if READ_ONLY else ""}"><span class="dot"></span>lite{" · read-only" if READ_ONLY else ""}</span>'
+    else:
+        q_placeholder = "Describe what you are looking for: 'sunset on the sea', 'dog in the mountains'…"
+        semantic_option_html = '<option value="semantic">Relevance</option>'
+        mode_chip_html = f'<span class="chip" title="Chroma: {html_escape(str(CHROMA_DIR))}"><span class="dot"></span>{html_escape(COLLECTION)}</span>'
+    hide_if_read_only = ' style="display:none"' if READ_ONLY else ""
 
     return html_page(f"""<!doctype html>
 <html lang="en">
@@ -1343,7 +1383,7 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
         <div class="tagline">Find moments in your archive by describing them</div>
       </div>
     </div>
-    <span class="chip" title="Chroma: {html_escape(str(CHROMA_DIR))}"><span class="dot"></span>{html_escape(COLLECTION)}</span>
+    {mode_chip_html}
   </header>
 
   <section class="panel">
@@ -1351,12 +1391,12 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
       <div class="searchbar">
         <div class="search-input">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="q" type="text" name="q" placeholder="Describe what you are looking for: 'sunset on the sea', 'dog in the mountains'…" autocomplete="off" />
+          <input id="q" type="text" name="q" placeholder="{html_escape(q_placeholder)}" autocomplete="off" />
         </div>
         <div class="inline-fields">
           <label class="field"><span>Sort</span>
             <select id="sort_by" name="sort_by">
-              <option value="semantic">Relevance</option>
+              {semantic_option_html}
               <option value="date_desc">Newest first</option>
               <option value="date_asc" selected>Oldest first</option>
             </select>
@@ -1394,7 +1434,7 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
     </form>
   </section>
 
-  <section class="panel">
+  <section class="panel"{' style="display:none"' if LITE else ""}>
     <h2 class="section-title">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></svg>
       Search by image
@@ -1421,13 +1461,13 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
 
 <div class="selbar" id="selbar" role="region" aria-label="Selection">
   <span class="count" id="selected-count">0 selected</span>
-  <button id="copy-selected-btn" type="button" class="btn btn-primary" title="Copy the original files to {html_escape(str(SELECTED_DIR))}">
+  <button id="copy-selected-btn" type="button" class="btn btn-primary"{hide_if_read_only} title="Copy the original files to {html_escape(str(SELECTED_DIR))}">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
     Copy to folder
   </button>
   <button id="slideshow-selected-btn" type="button" class="btn" title="Slideshow of the selected photos">▶ Slideshow</button>
   <button id="clear-selected-btn" type="button" class="btn btn-ghost">Clear</button>
-  <button id="delete-selected-btn" type="button" class="btn btn-danger">Delete…</button>
+  <button id="delete-selected-btn" type="button" class="btn btn-danger"{hide_if_read_only}>Delete…</button>
 </div>
 
 <button type="button" class="to-top" id="to-top" title="Back to top" aria-label="Back to top">
@@ -1673,6 +1713,7 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
 
     function syncSortWithSemanticQuery() {{
       if (!(qInput instanceof HTMLInputElement) || !(sortByInput instanceof HTMLSelectElement)) return;
+      if ({json.dumps(LITE)}) return;  // lite mode: no semantic sort
       const hasQuery = !!(qInput.value || "").trim();
       if (hasQuery && sortByInput.value !== "semantic") sortByInput.value = "semantic";
       else if (!hasQuery && sortByInput.value === "semantic") sortByInput.value = "date_asc";
@@ -1869,7 +1910,7 @@ def render_cards(
         mime_str = str(meta.get("mime") or "").lower() or None
         is_vid = is_video_media(p, mime_str)
         thumb = ensure_thumb(_id, p, mime=mime_str)
-        if not thumb and not is_vid:
+        if not thumb and not is_vid and not LITE:
             # Image thumbnail generation failed — skip the card
             continue
         # Videos without a thumbnail still get a card (placeholder shown)
@@ -1926,8 +1967,8 @@ def render_cards(
                 'this.closest(\'.card\').style.setProperty(\'--r\',r.toFixed(4));}">'
             )
         else:
-            # Video without a pre-generated thumbnail
-            thumb_html = '<div class="thumb thumb-video">&#9654;</div>'
+            # Video (or, in lite mode, photo) without a pre-generated thumbnail
+            thumb_html = f'<div class="thumb thumb-video">{"&#9654;" if row["is_video"] else ""}</div>'
         video_badge = '<span class="badge-video">VIDEO</span>' if row["is_video"] else ""
         place_html = (
             f'<div class="meta-place" title="{html_escape(row["place_name"])}">{html_escape(row["place_name"])}</div>'
@@ -1973,12 +2014,15 @@ def search_html(
     date_to: str = Query(default="", min_length=0),
     has_caption_en: bool = Query(default=False),
     only_complete: bool = Query(default=False),
-    sort_by: str = Query(default="date_asc", pattern="^(semantic|date_desc|date_asc)$"),
+    sort_by: str = Query(default="date_asc", pattern="^(semantic|date_desc|date_asc|)$"),
 ):
     q = (q or "").strip()
-    effective_sort_by = sort_by
-    if not q and sort_by == "semantic":
+    effective_sort_by = sort_by or "date_asc"
+    if not q and effective_sort_by == "semantic":
         effective_sort_by = "date_asc"
+    elif LITE and effective_sort_by == "semantic":
+        # No model: text matches are shown newest first.
+        effective_sort_by = "date_desc"
 
     candidate_ids: Optional[List[str]] = None
     dist_map: Dict[str, float] = {}
@@ -2021,6 +2065,7 @@ def search_html(
         date_to=date_to,
         has_caption_en=has_caption_en,
         only_complete=only_complete,
+        text_query=q if LITE else "",
     )
 
     if not rows:
@@ -2163,6 +2208,8 @@ def search_html(
 
 @app.post("/api/delete_images")
 def api_delete_images(payload: Dict[str, Any] = Body(...)):
+    if READ_ONLY:
+        raise HTTPException(403, "read-only mode")
     ids = payload.get("ids") if isinstance(payload, dict) else None
     if not isinstance(ids, list):
         raise HTTPException(400, "payload must contain 'ids' list")
@@ -2177,6 +2224,8 @@ def api_delete_images(payload: Dict[str, Any] = Body(...)):
 
 @app.post("/api/copy_selected")
 def api_copy_selected(payload: Dict[str, Any] = Body(...)):
+    if READ_ONLY:
+        raise HTTPException(403, "read-only mode")
     ids = payload.get("ids") if isinstance(payload, dict) else None
     if not isinstance(ids, list) or not ids:
         raise HTTPException(400, "payload must contain a non-empty 'ids' list")
@@ -3347,6 +3396,8 @@ def search_by_image_html(
     file: UploadFile = File(...),
     k: int = Query(default=DEFAULT_K, ge=1, le=MAX_K),
 ):
+    if LITE:
+        raise HTTPException(404, "search by image is not available in lite mode")
     try:
         content = file.file.read()
         from io import BytesIO
@@ -3397,6 +3448,8 @@ def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max"))
             db_mime = str(row["mime"] or "").strip() or None
 
     if p is None:
+        if LITE:
+            raise HTTPException(404, "id not found")
         col = chroma_collection()
         got = col.get(ids=[sha1], include=["metadatas"])
         if not got.get("ids"):
@@ -3421,6 +3474,9 @@ def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max"))
 
     suffix = p.suffix.lower()
     if suffix in {".heic", ".heif"}:
+        if LITE:
+            # Browsers cannot show HEIC and lite mode does not convert it.
+            raise HTTPException(404, "no display copy (run tools/precompute_display.py)")
         try:
             from io import BytesIO
 

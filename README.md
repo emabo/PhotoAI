@@ -47,6 +47,10 @@ lib/
   media_sorter.py           # date/path-based copy/move organizer
   mime_sqlite.py            # MIME detection
   thumbnail_precompute.py   # thumbnails for images/videos
+  display_cache.py          # resized display copies for viewer/slideshow
+
+tools/
+  precompute_display.py     # build all display copies in advance (needed by lite mode)
 
 verify/
   verify.py                         # full DB/filesystem/Chroma audit
@@ -138,6 +142,8 @@ PHOTOAI_RESTRICT_TO_PHOTOS_DIR=1
 PHOTOAI_SELECTED_DIR=~/Pictures/PhotoAISelectedImages
 PHOTOAI_DISPLAY_MAX=3840
 PHOTOAI_DISPLAY_CACHE_DIR=/path/to/cache/display
+PHOTOAI_LITE=0
+PHOTOAI_READ_ONLY=0
 ```
 
 ### Verification helper variables
@@ -316,6 +322,28 @@ uvicorn server.app:app --host 127.0.0.1 --port 8000
 - `PHOTOAI_SELECTED_DIR` (default `~/Pictures/PhotoAISelectedImages`)
 - `PHOTOAI_DISPLAY_MAX` (default `3840`): longest side of the resized photos used by the viewer and the slideshow
 - `PHOTOAI_DISPLAY_CACHE_DIR` (default `cache/display`): cache of those resized photos (safe to delete)
+- `PHOTOAI_LITE` (default `0`): lite mode, see below
+- `PHOTOAI_READ_ONLY` (default `0`): no deletion or copy (buttons hidden, `POST /api/delete_images` and `/api/copy_selected` answer 403), SQLite opened read-only
+
+### Lite mode (small machines)
+
+With `PHOTOAI_LITE=1` the server runs without AI models on a machine with little RAM and no GPU (about 55 MB of RAM measured on a synthetic archive):
+
+- `torch`, `open_clip` and `chromadb` are never imported: install only [requirements-lite.txt](requirements-lite.txt);
+- no semantic sort and no search by image (hidden; the endpoint answers 404);
+- the search box matches captions and tags in SQLite instead: every word must appear in the Italian caption (word prefix, accents ignored), the English caption or a tag; results newest first;
+- thumbnails and display copies are never generated, only served from the caches: photos without a thumbnail get a placeholder, photos without a display copy are served as the original, except HEIC (404, browsers cannot show it);
+- nothing is created on disk.
+
+Prepare the caches on the main machine, then copy database, thumbnails, display copies (and originals) to the lite machine:
+
+```bash
+python photoai.py ...                        # ingest, also creates thumbnails
+python tools/precompute_display.py --dry-run # how many display copies are missing
+python tools/precompute_display.py           # create them (PHOTOAI_DISPLAY_MAX, default 3840)
+```
+
+Use the same `PHOTOAI_DISPLAY_MAX` on both machines: copies are cached per size. On a shared LAN machine also set `PHOTOAI_READ_ONLY=1`: the server has no login.
 
 ### Slideshow and TV
 

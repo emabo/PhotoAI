@@ -1,0 +1,7 @@
+# Server in lite mode (PHOTOAI_LITE=1) on a small machine: no torch, open_clip
+# or chromadb. Only server/app.py runs there, not ingest or the verify tools.
+fastapi
+uvicorn
+pillow
+python-dotenv
+python-multipart
