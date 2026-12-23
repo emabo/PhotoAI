@@ -280,6 +280,12 @@ def ensure_display_image(sha1: str, img_path: Path, max_side: int) -> Optional[P
         return None
 
 
+def lite_poster(sha1: str) -> str:
+    """Video poster attribute in lite mode: the thumbnail stays visible when the
+    original is not on the lite machine."""
+    return f" poster='/thumb/{html_escape(sha1)}.jpg'" if LITE else ""
+
+
 def display_src(sha1: str, is_video: bool = False) -> str:
     """URL used by viewer/slideshow pages: resized for photos, original for videos."""
     if is_video:
@@ -1481,6 +1487,7 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
   <p class="muted" id="slideshow-what"></p>
   <div class="seg-label">Interval</div>
   <div class="seg" data-opt="interval">
+    <button type="button" class="btn" data-val="3">3 s</button>
     <button type="button" class="btn" data-val="5">5 s</button>
     <button type="button" class="btn" data-val="8">8 s</button>
     <button type="button" class="btn" data-val="15">15 s</button>
@@ -2368,7 +2375,7 @@ def photo_detail(
         )
 
         media_html = (
-            f"<video id='detail-photo' class='photo' src='/img/{html_escape(sha1)}' controls playsinline preload='metadata' style='display:block;'></video>"
+            f"<video id='detail-photo' class='photo' src='/img/{html_escape(sha1)}'{lite_poster(sha1)} controls playsinline preload='metadata' style='display:block;'></video>"
             if is_video
             else f"<img id='detail-photo' class='photo' src='/img/{html_escape(sha1)}' alt='photo' style='display:block;' />"
         )
@@ -2589,7 +2596,7 @@ def photo_viewer(
         slideshow_href = html_escape("/slideshow?" + urlencode(slideshow_params))
 
         media_html = (
-            f"<video id='viewer-media' class='viewer-media' src='/img/{html_escape(sha1)}' controls playsinline autoplay preload='metadata'></video>"
+            f"<video id='viewer-media' class='viewer-media' src='/img/{html_escape(sha1)}'{lite_poster(sha1)} controls playsinline autoplay preload='metadata'></video>"
             if is_video
             else f"<img id='viewer-media' class='viewer-media' src='{html_escape(display_src(sha1))}' alt='photo' />"
         )
@@ -3466,11 +3473,12 @@ def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max"))
     cache_headers = {"Cache-Control": "private, max-age=31536000, immutable"}
 
     if not p or not p.exists():
-        if LITE and max_side > 0 and not (p and is_video_media(p, db_mime)):
-            # Lite copy without originals: show the resized copy, else the
-            # thumbnail. The thumbnail is not cached for good, since a resized
-            # copy may be added later.
-            resized = display_cache_path(DISPLAY_CACHE_DIR, sha1, min(max(max_side, 320), 8192))
+        if LITE and not (p and is_video_media(p, db_mime)):
+            # Lite copy without originals: show the resized copy (also when the
+            # original is asked for), else the thumbnail. The thumbnail is not
+            # cached for good, since a resized copy may be added later.
+            size = min(max(max_side, 320), 8192) if max_side > 0 else DISPLAY_MAX
+            resized = display_cache_path(DISPLAY_CACHE_DIR, sha1, size)
             if resized.exists():
                 return FileResponse(str(resized), media_type="image/jpeg", headers=cache_headers)
             small = THUMB_DIR / f"{sha1}.jpg"
