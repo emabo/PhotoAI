@@ -342,7 +342,10 @@ Prepare the caches on the main machine, then copy database, thumbnails, display 
 python photoai.py ...                        # ingest, also creates thumbnails
 python tools/precompute_display.py --dry-run # how many display copies are missing
 python tools/precompute_display.py           # create them (PHOTOAI_DISPLAY_MAX, default 3840)
+python tools/precompute_display.py --prune   # also remove copies of photos no longer in the database
 ```
+
+Ingest does not create display copies: run the script again after adding photos (it only makes the missing ones). Deleting from the web UI or with `verify/remove_files.py` also removes the copies; `--prune` catches the rest (manual deletions, edited files).
 
 Use the same `PHOTOAI_DISPLAY_MAX` on both machines: copies are cached per size. On a shared LAN machine also set `PHOTOAI_READ_ONLY=1`: the server has no login.
 

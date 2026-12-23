@@ -5,7 +5,11 @@ The server makes them on demand, except in lite mode (PHOTOAI_LITE=1), where it
 only serves what is already cached: run this on the main machine after ingest,
 then sync the cache to the lite machine. Videos are skipped (served as is).
 
-    python tools/precompute_display.py [--max 3840] [--workers 4] [--dry-run]
+    python tools/precompute_display.py [--max 3840] [--workers 4] [--prune] [--dry-run]
+
+--prune also removes cached copies (of any size) whose photo is no longer in
+the database, e.g. after verify/remove_files.py or a manual deletion, and
+temporary files left by an interrupted run.
 
 Reads PHOTOAI_PHOTOS_DIR, PHOTOAI_SQLITE_DIR, PHOTOAI_DISPLAY_CACHE_DIR and
 PHOTOAI_DISPLAY_MAX from the environment (.env). Never modifies the archive:
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -41,6 +46,45 @@ def _work(job: Tuple[str, str, str, int]) -> Tuple[str, str]:
         return sha1, f"error: {e}"
 
 
+SHA1_JPG = re.compile(r"^[0-9a-f]{40}\.jpg$")
+TMP_MIN_AGE_SEC = 3600  # leave alone temporary files of a run still going
+
+
+def prune(cache_dir: Path, known: set, dry_run: bool) -> Tuple[int, int, int]:
+    """Remove copies whose sha1 is not in the database, and stale temporary
+    files. Only <cache_dir>/<number>/ folders are looked at. Returns (orphan
+    copies, temporary files, bytes)."""
+    orphans = tmps = size = 0
+    if not cache_dir.is_dir():
+        return 0, 0, 0
+    now = time.time()
+    for sub in cache_dir.iterdir():
+        if not sub.is_dir() or not sub.name.isdigit():
+            continue
+        for f in sub.iterdir():
+            name = f.name
+            if SHA1_JPG.match(name):
+                if name[:40] in known:
+                    continue
+                orphans += 1
+            elif name.startswith(".") and name.endswith(".tmp"):
+                try:
+                    if now - f.stat().st_mtime < TMP_MIN_AGE_SEC:
+                        continue
+                except OSError:
+                    continue
+                tmps += 1
+            else:
+                continue
+            try:
+                size += f.stat().st_size
+                if not dry_run:
+                    f.unlink()
+            except OSError as e:
+                print(f"cannot remove {f}: {e}", file=sys.stderr)
+    return orphans, tmps, size
+
+
 def main() -> int:
     load_dotenv()
     base = PROJECT_ROOT
@@ -53,7 +97,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Precompute resized display copies of photos.")
     ap.add_argument("--max", type=int, default=default_max, help=f"Longest side in px (default {default_max})")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
-    ap.add_argument("--dry-run", action="store_true", help="Only count what is missing")
+    ap.add_argument("--prune", action="store_true", help="Also remove copies of photos no longer in the database")
+    ap.add_argument("--dry-run", action="store_true", help="Only count what is missing (and what --prune would remove)")
     args = ap.parse_args()
     max_side = max(640, min(args.max, 8192))
 
@@ -65,6 +110,12 @@ def main() -> int:
         rows = con.execute("SELECT sha1, path, mime FROM images").fetchall()
     finally:
         con.close()
+
+    if args.prune:
+        known = {str(r[0]).strip().lower() for r in rows}
+        orphans, tmps, size = prune(cache_dir, known, args.dry_run)
+        verb = "would remove" if args.dry_run else "removed"
+        print(f"Prune: {verb} {orphans} copies no longer in the database and {tmps} stale temporary files ({size / 1e6:.1f} MB)")
 
     jobs = []
     cached = videos = missing_files = 0

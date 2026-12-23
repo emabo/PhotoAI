@@ -269,6 +269,7 @@ def remove_candidate(
     photos_dir: Path,
     thumb_dir: Path,
     dry_run: bool,
+    display_dir: Optional[Path] = None,
 ) -> Tuple[List[str], Optional[str]]:
     actions: List[str] = []
     abs_path = (photos_dir / candidate.relpath).resolve() if candidate.relpath else None
@@ -287,6 +288,15 @@ def remove_candidate(
             thumb_path.unlink()
     else:
         actions.append("thumb:(missing)")
+
+    # Resized display copies, one per size: <display_dir>/<max_side>/<sha1>.jpg
+    display_copies = sorted(display_dir.glob(f"*/{candidate.sha1}.jpg")) if display_dir and display_dir.is_dir() else []
+    for copy_path in display_copies:
+        actions.append(f"display:{copy_path}")
+        if not dry_run:
+            copy_path.unlink(missing_ok=True)
+    if not display_copies:
+        actions.append("display:(missing)")
 
     actions.append("sqlite:captions_fts")
     actions.append("sqlite:captions")
@@ -338,7 +348,7 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(
         description=(
-            "Remove files from filesystem, SQLite, Chroma, and thumbs. "
+            "Remove files from filesystem, SQLite, Chroma, thumbs and display copies. "
             "With --error, iterates over files with failed jobs; without --error, uses --path (also with wildcards)."
         ),
     )
@@ -355,6 +365,7 @@ def main() -> int:
 
     photos_dir = Path(must_env("PHOTOAI_PHOTOS_DIR")).expanduser().resolve()
     thumb_dir = Path(os.environ.get("PHOTOAI_THUMB_DIR", "cache/thumbs")).expanduser().resolve()
+    display_dir = Path(os.environ.get("PHOTOAI_DISPLAY_CACHE_DIR", "cache/display")).expanduser().resolve()
 
     if not photos_dir.exists() or not photos_dir.is_dir():
         raise RuntimeError(f"PHOTOAI_PHOTOS_DIR is not a valid directory: {photos_dir}")
@@ -377,6 +388,7 @@ def main() -> int:
         print(f"DB        : {db_path}")
         print(f"PHOTOS_DIR: {photos_dir}")
         print(f"THUMB_DIR : {thumb_dir}")
+        print(f"DISPLAY   : {display_dir}")
         if args.dry_run:
             print("Mode      : dry-run")
 
@@ -410,7 +422,7 @@ def main() -> int:
                 if answer == "a":
                     yes_to_all = True
 
-                actions, chroma_error = remove_candidate(con, candidate, photos_dir, thumb_dir, args.dry_run)
+                actions, chroma_error = remove_candidate(con, candidate, photos_dir, thumb_dir, args.dry_run, display_dir)
                 removed += 1
                 print("Actions:")
                 for action in actions:
@@ -458,7 +470,7 @@ def main() -> int:
                 if answer == "a":
                     yes_to_all = True
 
-                actions, chroma_error = remove_candidate(con, candidate, photos_dir, thumb_dir, args.dry_run)
+                actions, chroma_error = remove_candidate(con, candidate, photos_dir, thumb_dir, args.dry_run, display_dir)
                 removed += 1
                 print("Actions:")
                 for action in actions:
