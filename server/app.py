@@ -1313,6 +1313,9 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
 
     /* Results */
     /* Results bar: info on the left, navigation centered (same layout top and bottom) */
+    /* No scroll anchoring on the results: when a page replaces another, Chrome
+       would pick a new anchor in the new content and jump to the bottom. */
+    #results {{ overflow-anchor: none; }}
     .results-head {{ display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; margin: 22px 2px 14px; }}
     .results-foot {{ margin: 24px 2px 8px; }}
     .results-count {{ font-size: 14px; color: var(--muted); white-space: nowrap; }}
@@ -1787,6 +1790,15 @@ def index(request: Request, tv: str = Query(default="", min_length=0)):
         history.replaceState(history.state, "", url);
       }} catch (e) {{}}
     }}
+
+    // Bottom pager: once the new page has settled, bring its top bar into view
+    // (htmx's show: modifier scrolls too early and leaves it partly hidden).
+    document.body.addEventListener("htmx:afterSettle", (ev) => {{
+      const elt = ev?.detail?.requestConfig?.elt;
+      if (ev?.detail?.target?.id === "results" && elt && elt.closest && elt.closest(".results-foot")) {{
+        document.getElementById("results").scrollIntoView({{ block: "start", behavior: "instant" }});
+      }}
+    }});
 
     document.body.addEventListener("htmx:afterSwap", (ev) => {{
       const target = ev?.detail?.target;
@@ -2278,10 +2290,11 @@ def search_html(
         f"title='Slideshow of all {total_rows} results'>▶ Slideshow</button></span>"
     )
     head_html = f"<div class='results-head' data-page='{page}'>{info_html}{pager()}{slideshow_btn}</div>"
-    # Bottom bar: after loading the new page, scroll back to the top of the results.
+    # Bottom bar: after loading the new page, the page scrolls back to the top of
+    # the results (htmx:afterSettle handler in the home page script).
     bottom_html = (
         f"<div class='results-head results-foot'>{info_html}"
-        f"{pager('innerHTML show:#results:top')}<span></span></div>"
+        f"{pager('innerHTML')}<span></span></div>"
     )
 
     return head_html + cards_html + bottom_html
@@ -3299,6 +3312,7 @@ SLIDESHOW_JS = r"""
 
   document.addEventListener("keydown", (ev) => {
     const k = ev.key, c = ev.keyCode;
+    wokeBar = false;
     activate();
     wake();
     let handled = true;
@@ -3318,6 +3332,11 @@ SLIDESHOW_JS = r"""
     if (handled) ev.preventDefault();
   });
 
+  // A tap or click while the bar is hidden only brings the bar back, on the
+  // stage (it would go to prev/next/pause) and on the buttons alike (the user
+  // could not see what they were tapping). Captured before wake() clears idle.
+  let wokeBar = false;
+  window.addEventListener("pointerdown", () => { wokeBar = document.body.classList.contains("idle"); }, { capture: true, passive: true });
   ["mousemove", "pointerdown", "touchstart"].forEach((t) => document.addEventListener(t, wake, { passive: true }));
   document.addEventListener("pointerdown", activate, { passive: true });
 
@@ -3326,6 +3345,7 @@ SLIDESHOW_JS = r"""
   const stage = $("stage");
   stage.addEventListener("click", (ev) => {
     if (Date.now() < swallowClick) return;
+    if (wokeBar) { wokeBar = false; return; }
     const x = ev.clientX / window.innerWidth;
     if (x < 0.25) go(-1);
     else if (x > 0.75) go(1);
@@ -3347,7 +3367,12 @@ SLIDESHOW_JS = r"""
 
   const bind = (id, fn) => {
     const b = $(id);
-    b.addEventListener("click", (ev) => { ev.stopPropagation(); fn(); b.blur(); });
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (wokeBar) { wokeBar = false; return; }
+      fn();
+      b.blur();
+    });
   };
   bind("exit-btn", exit);
   bind("prev-btn", () => go(-1));
