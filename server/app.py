@@ -136,6 +136,9 @@ logger.info(
 SEARCH_CONTEXT_TTL_SEC = 30 * 60
 # Each search stores its whole result list too (for slideshows): cap memory use.
 SEARCH_CONTEXT_MAX = 300
+# Cap on the ids kept by all contexts together (a search over the whole archive
+# stores every id); they are packed as 20-byte digests (about 20 MB in all).
+SEARCH_CONTEXT_MAX_IDS = 1_000_000
 SEARCH_CONTEXTS: Dict[str, Dict[str, Any]] = {}
 
 # ---------------------------
@@ -404,7 +407,13 @@ def fetch_images_filtered(
     has_caption_en: bool,
     only_complete: bool,
     text_query: str = "",
-) -> List[sqlite3.Row]:
+    ids_only_order: str = "",
+) -> List[Any]:
+    """
+    Rows of the images matching the filters, in no particular order. With
+    ids_only_order ("date_asc" or "date_desc") only the sha1 strings, sorted by
+    SQLite like the date sorts of search_html: far less memory than every row.
+    """
     if not SQLITE_DB_PATH.exists():
         return []
 
@@ -521,6 +530,18 @@ def fetch_images_filtered(
         {where_sql}
     """
 
+    if ids_only_order:
+        direction = "DESC" if ids_only_order == "date_desc" else "ASC"
+        sql = (
+            f"SELECT i.sha1 FROM images i {where_sql} "
+            f"ORDER BY (i.taken_at IS NULL) ASC, i.taken_at {direction}, i.path ASC"
+        )
+        con = sqlite_connect()
+        try:
+            return [r[0] for r in con.execute(sql, tuple(params))]
+        finally:
+            con.close()
+
     con = sqlite_connect()
     try:
         return con.execute(sql, tuple(params)).fetchall()
@@ -614,29 +635,7 @@ def get_photo_detail(sha1: str) -> Optional[Dict[str, Any]]:
             (sha1,),
         ).fetchall()
 
-        nav_row = con.execute(
-            """
-            WITH ordered AS (
-              SELECT
-                sha1,
-                row_number() OVER (
-                  ORDER BY (taken_at IS NULL) ASC, taken_at ASC, path ASC
-                ) AS rn
-              FROM images
-            )
-            SELECT
-              p.sha1 AS prev_sha1,
-                            n.sha1 AS next_sha1,
-                            (SELECT sha1 FROM ordered ORDER BY rn ASC LIMIT 1) AS first_sha1,
-                            (SELECT sha1 FROM ordered ORDER BY rn DESC LIMIT 1) AS last_sha1
-            FROM ordered c
-            LEFT JOIN ordered p ON p.rn = c.rn - 1
-            LEFT JOIN ordered n ON n.rn = c.rn + 1
-            WHERE c.sha1 = ?
-            LIMIT 1
-            """,
-            (sha1,),
-        ).fetchone()
+        nav_row = global_nav(sha1)
 
         return {
             "image": image_row,
@@ -685,15 +684,47 @@ def store_search_context(ids: List[str], full: Optional[str] = None) -> str:
         SEARCH_CONTEXTS.pop(k, None)
     while len(SEARCH_CONTEXTS) >= SEARCH_CONTEXT_MAX:
         SEARCH_CONTEXTS.pop(next(iter(SEARCH_CONTEXTS)), None)  # oldest first
+    stored = sum(context_size(v) for v in SEARCH_CONTEXTS.values())
+    while SEARCH_CONTEXTS and stored + len(ids) > SEARCH_CONTEXT_MAX_IDS:
+        stored -= context_size(SEARCH_CONTEXTS.pop(next(iter(SEARCH_CONTEXTS))))
 
     token = uuid.uuid4().hex
-    SEARCH_CONTEXTS[token] = {
-        "ids": list(ids),
-        "created_at": now,
-    }
+    SEARCH_CONTEXTS[token] = {"created_at": now}
+    set_context_ids(SEARCH_CONTEXTS[token], ids)
     if full:
         SEARCH_CONTEXTS[token]["full"] = full
     return token
+
+
+def set_context_ids(item: Dict[str, Any], ids: List[str]) -> None:
+    """Store ids in a context packed as 20-byte digests (about a fifth of the
+    memory of a list of strings); as a list if they are not all hex sha1."""
+    item.pop("ids", None)
+    item.pop("packed", None)
+    try:
+        if all(len(x) == 40 for x in ids):
+            item["packed"] = bytes.fromhex("".join(ids))
+            return
+    except (TypeError, ValueError):
+        pass
+    item["ids"] = list(ids)
+
+
+def context_ids(item: Dict[str, Any]) -> Optional[List[str]]:
+    packed = item.get("packed")
+    if isinstance(packed, bytes):
+        h = packed.hex()
+        return [h[i:i + 40] for i in range(0, len(h), 40)]
+    ids = item.get("ids")
+    return [str(x) for x in ids] if isinstance(ids, list) else None
+
+
+def context_size(item: Dict[str, Any]) -> int:
+    packed = item.get("packed")
+    if isinstance(packed, bytes):
+        return len(packed) // 20
+    ids = item.get("ids")
+    return len(ids) if isinstance(ids, list) else 0
 
 
 def full_context_token(token: str) -> str:
@@ -719,10 +750,7 @@ def load_search_context(token: str) -> Optional[List[str]]:
         SEARCH_CONTEXTS.pop(t, None)
         return None
 
-    ids = item.get("ids")
-    if not isinstance(ids, list):
-        return None
-    return [str(x) for x in ids]
+    return context_ids(item)
 
 
 def all_ids_in_date_order() -> List[str]:
@@ -737,6 +765,50 @@ def all_ids_in_date_order() -> List[str]:
         return [r["sha1"] for r in rows]
     finally:
         con.close()
+
+
+# The whole archive in date order, packed as 20-byte digests (about 2 MB for
+# 100k photos), for the detail/viewer navigation without a search context.
+# Rebuilt when the database or its WAL file changes.
+_GLOBAL_ORDER: Dict[str, Any] = {"key": None, "packed": b""}
+
+
+def global_order() -> bytes:
+    key = []
+    for f in (SQLITE_DB_PATH, SQLITE_DB_PATH.with_name(SQLITE_DB_PATH.name + "-wal")):
+        try:
+            st = f.stat()
+            key.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            key.append(None)
+    if _GLOBAL_ORDER["key"] != key:
+        _GLOBAL_ORDER["packed"] = bytes.fromhex("".join(all_ids_in_date_order()))
+        _GLOBAL_ORDER["key"] = key
+    return _GLOBAL_ORDER["packed"]
+
+
+def global_nav(sha1: str) -> Optional[Dict[str, Optional[str]]]:
+    """prev/next/first/last of sha1 in the global date order."""
+    try:
+        packed = global_order()
+        digest = bytes.fromhex(sha1)
+    except (OSError, ValueError):
+        return None
+    if len(digest) != 20:
+        return None
+    i = packed.find(digest)
+    while i >= 0 and i % 20:
+        i = packed.find(digest, i + 1)
+    if i < 0:
+        return None
+    n, k = len(packed) // 20, i // 20
+    at = lambda j: packed[j * 20:(j + 1) * 20].hex()  # noqa: E731
+    return {
+        "prev_sha1": at(k - 1) if k > 0 else None,
+        "next_sha1": at(k + 1) if k < n - 1 else None,
+        "first_sha1": at(0),
+        "last_sha1": at(n - 1),
+    }
 
 
 def fetch_slideshow_items(ids: List[str]) -> List[List[Any]]:
@@ -813,14 +885,14 @@ def purge_context_ids(ids_to_remove: List[str]) -> None:
     removed = set(ids_to_remove)
     for key in list(SEARCH_CONTEXTS.keys()):
         item = SEARCH_CONTEXTS.get(key) or {}
-        ids = item.get("ids")
-        if not isinstance(ids, list):
+        ids = context_ids(item)
+        if ids is None:
             continue
         new_ids = [sid for sid in ids if sid not in removed]
         if not new_ids:
             SEARCH_CONTEXTS.pop(key, None)
         elif len(new_ids) != len(ids):
-            item["ids"] = new_ids
+            set_context_ids(item, new_ids)
 
 
 def delete_images_everywhere(ids: List[str]) -> Dict[str, Any]:
@@ -2066,7 +2138,9 @@ def search_html(
             dist_map[sid] = dist
             chroma_meta_map[sid] = meta or {}
 
-    rows = fetch_images_filtered(
+    # SQLite filters and sorts by date and only the ids are loaded (the rows are
+    # read below for the current page only): far less memory than every row.
+    matching_ids = fetch_images_filtered(
         candidate_ids=candidate_ids if use_semantic_candidates and bool(mime_clean_for_check) else None,
         folder=folder,
         mime=mime,
@@ -2078,38 +2152,25 @@ def search_html(
         has_caption_en=has_caption_en,
         only_complete=only_complete,
         text_query=q if LITE else "",
+        ids_only_order="date_asc" if effective_sort_by == "date_asc" else "date_desc",
     )
 
-    if not rows:
+    if not matching_ids:
         return "<div class='empty'>No results with current filters.</div>"
 
-    total_rows = len(rows)
-    row_map = {r["sha1"]: r for r in rows}
+    total_rows = len(matching_ids)
 
     if use_semantic_candidates:
-        semantic_ids = [sid for sid in (candidate_ids or []) if sid in row_map]
+        matching = set(matching_ids)
+        semantic_ids = [sid for sid in (candidate_ids or []) if sid in matching]
         if mime_clean_for_check:
             ordered_ids = semantic_ids
         else:
+            # Semantic matches first, then the rest, most recent first.
             semantic_id_set = set(semantic_ids)
-            remaining_rows = [r for r in rows if r["sha1"] not in semantic_id_set]
-            remaining_rows.sort(
-                key=lambda r: ((r["taken_at"] is None), -(r["taken_at"] or 0), r["path"] or ""),
-            )
-            ordered_ids = semantic_ids + [r["sha1"] for r in remaining_rows]
-    elif effective_sort_by == "date_asc":
-        ordered_rows = sorted(
-            rows,
-            key=lambda r: ((r["taken_at"] is None), (r["taken_at"] or 0), r["path"] or ""),
-        )
-        ordered_ids = [r["sha1"] for r in ordered_rows]
+            ordered_ids = semantic_ids + [sid for sid in matching_ids if sid not in semantic_id_set]
     else:
-        # date_desc, or "semantic" with no query / with skip_chroma → show most recent first
-        ordered_rows = sorted(
-            rows,
-            key=lambda r: ((r["taken_at"] is None), -(r["taken_at"] or 0), r["path"] or ""),
-        )
-        ordered_ids = [r["sha1"] for r in ordered_rows]
+        ordered_ids = matching_ids
 
     # Whole result (all pages) for the slideshow and the viewer's ▶ button.
     full_ctx = store_search_context(ordered_ids)
@@ -2119,6 +2180,10 @@ def search_html(
     start_idx = (page - 1) * k
     end_idx = start_idx + k
     ordered_ids = ordered_ids[start_idx:end_idx]
+    row_map = {
+        r["sha1"]: r
+        for r in fetch_images_filtered(ordered_ids, "", "", "", "", "", "", "", False, False)
+    }
 
     out_ids: List[str] = []
     out_dists: List[Optional[float]] = []
