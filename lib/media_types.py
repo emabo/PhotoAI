@@ -23,6 +23,16 @@ VIDEO_EXTENSIONS: Set[str] = {
     ".mp4",
 }
 
+# Never imported although their content is a supported image: .THM are the
+# JPEG thumbnails some cameras save next to each video.
+IGNORED_EXTENSIONS: Set[str] = {
+    ".thm",
+}
+
+
+def is_ignored_path(path) -> bool:
+    return str(path).lower().endswith(tuple(IGNORED_EXTENSIONS))
+
 
 def normalize_mime(mime: Optional[str]) -> Optional[str]:
     if not mime:

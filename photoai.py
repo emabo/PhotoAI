@@ -25,6 +25,7 @@ from lib.media_types import (
     BASE_ONLY_MIME_TYPES,
     SUPPORTED_MIME_TYPES,
     is_base_only_mime,
+    is_ignored_path,
     is_supported_mime,
 )
 
@@ -670,10 +671,11 @@ def run_sync_missing_photos_dir(
 
                 mime = detect_mime(img_path)
 
-                if not is_supported_mime(mime):
+                if is_ignored_path(img_path) or not is_supported_mime(mime):
                     skipped_unsupported_count += 1
                     if not summary_only:
-                        print(f"[SKIP] {relpath} -> unsupported mime: {mime or 'unknown'}")
+                        reason = "ignored extension" if is_ignored_path(img_path) else f"unsupported mime: {mime or 'unknown'}"
+                        print(f"[SKIP] {relpath} -> {reason}")
                     continue
 
                 sha1 = sha1_file(img_path)
@@ -1418,10 +1420,10 @@ def process_one_image(
     from lib import chroma_image_index as idxmod
 
     mime = detect_mime(img_path)
-    if not is_supported_mime(mime):
+    if is_ignored_path(img_path) or not is_supported_mime(mime):
         if sha1 is None:
             sha1 = sha1_file(img_path)
-        return sha1, f"unsupported mime: {mime or 'unknown'}"
+        return sha1, "ignored extension" if is_ignored_path(img_path) else f"unsupported mime: {mime or 'unknown'}"
 
     if is_base_only_mime(mime):
         return process_one_base_media(
