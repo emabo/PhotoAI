@@ -2958,6 +2958,8 @@ SLIDESHOW_CSS = """
       transition: opacity .6s; pointer-events: none; text-align: center; max-width: 92vw; }
     .hint.gone { opacity: 0; }
     .message { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; z-index: 30; }
+    /* display: grid would override [hidden]: the empty layer would swallow every click. */
+    .message[hidden] { display: none; }
     .message a { color: #b9b0ff; }
     body.idle { cursor: none; }
     body.idle .bar { opacity: 0; pointer-events: none; }
@@ -3233,6 +3235,8 @@ SLIDESHOW_JS = r"""
     let handled = true;
     if (k === "ArrowRight" || k === "MediaTrackNext" || c === 417) go(1);
     else if (k === "ArrowLeft" || k === "MediaTrackPrevious" || c === 412) go(-1);
+    // Enter/Space on a focused button press that button, not OK.
+    else if ((k === "Enter" || k === " ") && document.activeElement && document.activeElement.matches("button")) handled = false;
     else if (k === "Enter" || k === " " || k === "MediaPlayPause") okPressed();
     else if (k === "MediaPlay" || c === 415) setPlaying(true);
     else if (k === "MediaPause" || c === 19) setPlaying(false);
