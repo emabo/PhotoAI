@@ -3025,6 +3025,17 @@ SLIDESHOW_CSS = """
       border: 1px solid rgba(255,255,255,.35); border-radius: 999px; padding: 8px 14px; min-width: 42px; }
     .btn:hover, .btn:focus-visible { background: rgba(255,255,255,.18); outline: none; border-color: #fff; }
     .pill { font-size: 14px; opacity: .9; font-variant-numeric: tabular-nums; padding: 0 6px; }
+    /* Phones in portrait: compact buttons on two rows, playback controls centred
+       on the second one; the rows scroll sideways if they still don't fit. */
+    @media (max-width: 560px) {
+      .bar { flex-wrap: wrap; gap: 8px 6px; padding: 10px 10px 24px; }
+      .bar .group { gap: 6px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+      .bar .group::-webkit-scrollbar { display: none; }
+      .bar .group:nth-child(2) { order: 3; flex-basis: 100%; justify-content: center; }
+      .btn { font-size: 14px; padding: 7px 10px; min-width: 38px; flex-shrink: 0; }
+      .btn .label { display: none; }
+      .pill { font-size: 13px; padding: 0 2px; flex-shrink: 0; }
+    }
     .info { position: fixed; left: 28px; bottom: 24px; z-index: 6; max-width: 70vw; pointer-events: none;
       font-size: 18px; line-height: 1.35; text-shadow: 0 1px 4px rgba(0,0,0,.9), 0 0 18px rgba(0,0,0,.6);
       transition: opacity .4s; }
@@ -3471,7 +3482,7 @@ def slideshow(
 
   <div class="bar">
     <div class="group">
-      <button id="exit-btn" class="btn" type="button" title="Exit (Back / Esc)">✕ Exit</button>
+      <button id="exit-btn" class="btn" type="button" title="Exit (Back / Esc)">✕<span class="label"> Exit</span></button>
       <span id="counter" class="pill"></span>
     </div>
     <div class="group">
