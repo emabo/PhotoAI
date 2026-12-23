@@ -1900,8 +1900,13 @@ def render_cards(
     for _id, dist, meta in zip(ids, dists, metas):
         meta = meta or {}
         p = pick_image_path(meta)
-        if not p or not p.exists():
+        if not p:
             continue
+        if not p.exists():
+            # Lite copies may hold only the DB and thumbnails, without originals:
+            # the card is shown when its thumbnail exists.
+            if not LITE or not (THUMB_DIR / f"{_id}.jpg").exists():
+                continue
 
         # Restrict serving if requested
         if RESTRICT_TO_PHOTOS_DIR and not within_photos_dir(p):
@@ -3457,14 +3462,24 @@ def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max"))
         meta = (got.get("metadatas") or [None])[0] or {}
         p = pick_image_path(meta)
 
+    # Content is addressed by sha1, so browsers/TVs may cache it for good.
+    cache_headers = {"Cache-Control": "private, max-age=31536000, immutable"}
+
     if not p or not p.exists():
+        if LITE and max_side > 0 and not (p and is_video_media(p, db_mime)):
+            # Lite copy without originals: show the resized copy, else the
+            # thumbnail. The thumbnail is not cached for good, since a resized
+            # copy may be added later.
+            resized = display_cache_path(DISPLAY_CACHE_DIR, sha1, min(max(max_side, 320), 8192))
+            if resized.exists():
+                return FileResponse(str(resized), media_type="image/jpeg", headers=cache_headers)
+            small = THUMB_DIR / f"{sha1}.jpg"
+            if small.exists():
+                return FileResponse(str(small), media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
         raise HTTPException(404, "file missing")
 
     if RESTRICT_TO_PHOTOS_DIR and not within_photos_dir(p):
         raise HTTPException(403, "file outside PHOTOS_DIR")
-
-    # Content is addressed by sha1, so browsers/TVs may cache it for good.
-    cache_headers = {"Cache-Control": "private, max-age=31536000, immutable"}
 
     if max_side > 0 and not is_video_media(p, db_mime):
         max_side = min(max(max_side, 320), 8192)

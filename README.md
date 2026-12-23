@@ -333,9 +333,10 @@ With `PHOTOAI_LITE=1` the server runs without AI models on a machine with little
 - no semantic sort and no search by image (hidden; the endpoint answers 404);
 - the search box matches captions and tags in SQLite instead: every word must appear in the Italian caption (word prefix, accents ignored), the English caption or a tag; results newest first;
 - thumbnails and display copies are never generated, only served from the caches: photos without a thumbnail get a placeholder, photos without a display copy are served as the original, except HEIC (404, browsers cannot show it);
+- originals are optional: a photo whose original is missing is still listed when it has a thumbnail, and the viewer shows its display copy or, without one, the thumbnail. Downloading the original and playing videos need the original file;
 - nothing is created on disk.
 
-Prepare the caches on the main machine, then copy database, thumbnails, display copies (and originals) to the lite machine:
+Prepare the caches on the main machine, then copy database, thumbnails, display copies and, if there is room, originals to the lite machine:
 
 ```bash
 python photoai.py ...                        # ingest, also creates thumbnails
