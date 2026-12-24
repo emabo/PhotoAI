@@ -57,6 +57,8 @@ verify/
   resolve_same_sha1_files.py        # interactive duplicate resolution
   copy_files_missing_from_db.py     # copy files missing from DB while preserving relpath
   remove_files.py                   # interactive removal from filesystem/DB/Chroma/thumbs
+  missing_originals.py              # report of DB entries whose file is missing (moved, renamed, deleted)
+  prune_orphans.py                  # remove Chroma entries, thumbnails and display copies of photos no longer in the DB
 ```
 
 ---
@@ -500,6 +502,23 @@ python verify/resolve_same_sha1_files.py --limit 20
 - `q`: quit
 
 ---
+
+## 7b) `verify/missing_originals.py` and `verify/prune_orphans.py`
+
+`missing_originals.py` explains the entries whose file is no longer at its path: same name elsewhere with the same sha1 (moved), only case or accents differ, same name with other content, folder or file gone. The terminal shows counts only; the details go to an HTML report with thumbnails and links to the web UI:
+
+```bash
+python verify/missing_originals.py --report ~/missing-originals.html --base-url http://127.0.0.1:8000
+```
+
+`prune_orphans.py` removes from both Chroma collections, the thumbnail cache and the display copies whatever has no row in the database any more (e.g. caption embeddings left by deletions made from the web UI before it removed them too). Stop the server first, so that it does not keep stale Chroma data in memory:
+
+```bash
+python verify/prune_orphans.py --dry-run
+python verify/prune_orphans.py
+```
+
+It refuses to run during an ingest and, without `--force`, skips a collection or cache where orphans are more than half (usually a wrong path).
 
 ## 8) `verify/copy_files_missing_from_db.py`
 
