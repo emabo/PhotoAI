@@ -81,6 +81,8 @@ THUMB_DIR = Path(os.environ.get("PHOTOAI_THUMB_DIR", str(BASE / "cache" / "thumb
 PHOTOS_DIR = Path(os.environ.get("PHOTOAI_PHOTOS_DIR", str(BASE / "photos"))).expanduser().resolve()
 
 COLLECTION = os.environ.get("PHOTOAI_COLLECTION", "images_openclip_vitl14_336")
+# Caption embeddings written by the ingest (photoai.py): deletions clean it too.
+CAPTIONS_COLLECTION = os.environ.get("PHOTOAI_CAPTIONS_COLLECTION", "captions_openclip_vitl14_336")
 DEVICE = "cpu" if LITE else os.environ.get("PHOTOAI_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
 THUMB_SIZE = int(os.environ.get("PHOTOAI_THUMB_SIZE", "256"))
 DEFAULT_K = int(os.environ.get("PHOTOAI_DEFAULT_K", "60"))
@@ -1014,6 +1016,12 @@ def delete_images_everywhere(ids: List[str]) -> Dict[str, Any]:
             deleted_chroma = len(ordered_ids)
         except Exception as e:
             chroma_error = str(e)
+        # Caption embeddings: missing collection or ids are not an error.
+        if CAPTIONS_COLLECTION.strip():
+            try:
+                chroma_client(str(CHROMA_DIR)).get_collection(CAPTIONS_COLLECTION).delete(ids=ordered_ids)
+            except Exception as e:
+                logger.warning("caption embeddings not deleted: %s", e)
 
     purge_context_ids(ordered_ids)
 
