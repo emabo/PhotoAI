@@ -266,16 +266,41 @@ def display_cache_paths(sha1: str) -> List[Path]:
     return [d / f"{sha1}.jpg" for d in DISPLAY_CACHE_DIR.iterdir() if d.is_dir()]
 
 
+def cached_display_copy(sha1: str, max_side: int, allow_smaller: bool = False) -> Optional[Path]:
+    """
+    An existing resized copy for max_side: the exact size, else the smallest
+    cached larger one (so a single size, e.g. PHOTOAI_DISPLAY_MAX, serves every
+    request), else with allow_smaller the largest cached smaller one.
+    """
+    exact = display_cache_path(DISPLAY_CACHE_DIR, sha1, max_side)
+    if exact.exists():
+        return exact
+    try:
+        sizes = sorted(int(d.name) for d in DISPLAY_CACHE_DIR.iterdir() if d.is_dir() and d.name.isdigit())
+    except OSError:
+        return None
+    candidates = [s for s in sizes if s > max_side]
+    if allow_smaller:
+        candidates += [s for s in reversed(sizes) if s < max_side]
+    for size in candidates:
+        p = display_cache_path(DISPLAY_CACHE_DIR, sha1, size)
+        if p.exists():
+            return p
+    return None
+
+
 def ensure_display_image(sha1: str, img_path: Path, max_side: int) -> Optional[Path]:
     """
-    Return a JPEG copy of the photo whose longest side is at most max_side,
-    EXIF-oriented, cached on disk. Returns None if the original is already small
-    enough to be served as is (or cannot be decoded). In lite mode only an
-    existing copy is returned (see tools/precompute_display.py).
+    Return a JPEG copy of the photo for max_side, EXIF-oriented, cached on disk:
+    an existing copy of that size or larger (see cached_display_copy), else a new
+    one whose longest side is at most max_side. Returns None if the original is
+    already small enough to be served as is (or cannot be decoded). In lite mode
+    only an existing copy is returned (see tools/precompute_display.py).
     """
+    cached = cached_display_copy(sha1, max_side, allow_smaller=LITE)
+    if cached is not None:
+        return cached
     out = display_cache_path(DISPLAY_CACHE_DIR, sha1, max_side)
-    if out.exists():
-        return out
     if LITE:
         return None
     try:
@@ -3091,16 +3116,10 @@ SLIDESHOW_JS = r"""
   const videoMode = String(pick(CFG.videos, prefs.videos, "skip"));
   let showInfo = String(pick(CFG.info, prefs.info, "1")) !== "0";
 
-  // Resolution: TV → configured max; otherwise the smallest bucket covering the screen.
+  // Resolution: ?max= if given, else the configured display size on every
+  // device, so that a single set of resized copies is cached.
   let maxSide = parseInt(CFG.max || 0, 10);
-  if (!(maxSide > 0)) {
-    if (CFG.tv) maxSide = CFG.displayMax;
-    else {
-      const need = Math.max(screen.width || 1920, screen.height || 1080) * (window.devicePixelRatio || 1);
-      const buckets = [1280, 1920, 2560, 3840, CFG.displayMax].filter((b) => b <= CFG.displayMax).sort((a, b) => a - b);
-      maxSide = buckets.find((b) => b >= need) || CFG.displayMax;
-    }
-  }
+  if (!(maxSide > 0)) maxSide = CFG.displayMax;
 
   let items = CFG.items || [];
   if (videoMode !== "play") items = items.filter((it) => !it[1]);
@@ -3560,9 +3579,10 @@ def thumb(sha1: str):
 @app.get("/img/{sha1}")
 def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max")):
     """
-    Original media file. With ?max=N (photos only) serve a cached JPEG whose
-    longest side is at most N px (viewer/slideshow); the original is served when
-    it is already smaller than that.
+    Original media file. With ?max=N (photos only) serve a cached JPEG for N px
+    (viewer/slideshow): a copy of that size, or a larger one already cached,
+    else a new one at most N px; the original is served when it is already
+    smaller than that.
     """
     p = None
     db_mime: Optional[str] = None
@@ -3595,8 +3615,8 @@ def img(sha1: str, max_side: int = Query(default=0, ge=0, le=8192, alias="max"))
             # original is asked for), else the thumbnail. The thumbnail is not
             # cached for good, since a resized copy may be added later.
             size = min(max(max_side, 320), 8192) if max_side > 0 else DISPLAY_MAX
-            resized = display_cache_path(DISPLAY_CACHE_DIR, sha1, size)
-            if resized.exists():
+            resized = cached_display_copy(sha1, size, allow_smaller=True)
+            if resized is not None:
                 return FileResponse(str(resized), media_type="image/jpeg", headers=cache_headers)
             small = THUMB_DIR / f"{sha1}.jpg"
             if small.exists():

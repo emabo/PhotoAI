@@ -306,7 +306,7 @@ uvicorn server.app:app --host 127.0.0.1 --port 8000
 - `GET /slideshow` — fullscreen slideshow (`ctx`, `start`, `interval`, `order=original|shuffle`, `videos=skip|play`, `info=0|1`, `back`, `max`)
 - `POST /api/slideshow_context` — store a list of ids (e.g. the selected photos) for a slideshow
 - `GET /thumb/{sha1}.jpg` — thumbnail
-- `GET /img/{sha1}` — original file; `?max=N` serves a cached JPEG resized to at most N px (photos only)
+- `GET /img/{sha1}` — original file; `?max=N` serves a cached JPEG resized to at most N px, or an already cached larger copy (photos only; in lite mode also a smaller one). The viewer and the slideshow always ask for `PHOTOAI_DISPLAY_MAX`, so one size is cached
 
 ### Important variables
 
